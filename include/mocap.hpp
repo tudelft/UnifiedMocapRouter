@@ -16,14 +16,12 @@
 #ifndef H_MOCAP
 #define H_MOCAP
 
+#include <cstdint>
+#include <string>
 #include <vector>
-#include <mutex>
-#include <boost/program_options.hpp>
 
-#include <iostream>
-#include <csignal>
-#include <thread>
-
+#include "lifecycle.hpp"
+#include "program_options.hpp"
 #include "pose_calculations.hpp"
 #include "rigid_body.hpp"
 #include "agent.hpp"
@@ -31,30 +29,29 @@
 class Mocap
 {
 protected:
-    Agent* agent;
+    Agent *agent{nullptr};
     std::vector<RigidBody> RBs;
 
 public:
-    Mocap();
-    Mocap(const Mocap &other);
-    ~Mocap();
-    void enroll_agent(Agent *a) {
-        this->agent = a;
-    }
-    void track_rigid_body( RigidBody& rb ) {
-        this->RBs.push_back(rb);
-    }
+    Mocap() = default;
+    Mocap(const Mocap &other) = delete;
+    Mocap &operator=(const Mocap &other) = delete;
+    virtual ~Mocap() = default;
+
+    void enroll_agent(Agent *a) { this->agent = a; }
+    void reserve_rigid_bodies(std::size_t count) { this->RBs.reserve(count); }
+    void track_rigid_body(const RigidBody &rb) { this->RBs.push_back(rb); }
 
     std::string name; // Name of the mocap system printed in --quiet mode
 
     virtual void banner();
 
     // Extra Program Options
-    virtual void add_extra_po(boost::program_options::options_description &desc);
-    virtual void parse_extra_po(const boost::program_options::variables_map &vm);
+    virtual void add_extra_po(po::options_description &desc);
+    virtual void parse_extra_po(const po::variables_map &vm);
     virtual int connect();
 
     virtual void set_time_offset(uint64_t cam_time);
 };
 
-#endif
+#endif // H_MOCAP

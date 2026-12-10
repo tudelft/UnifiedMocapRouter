@@ -16,14 +16,15 @@
 #ifndef H_POSE_CALCULATIONS
 #define H_POSE_CALCULATIONS
 
-#include <iostream>
-#include <csignal>
-#include <cstdint>
 #include <cmath>
 #include <cstdint>
+#include <iosfwd>
 
 enum CoordinateSystem { NED, ENU };
-enum ArenaDirection{ RIGHT=0, FAR, LEFT, NEAR, TRUE_NORTH };
+enum ArenaDirection { RIGHT = 0, FAR, LEFT, NEAR, TRUE_NORTH };
+
+std::ostream &operator<<(std::ostream &lhs, CoordinateSystem e);
+std::ostream &operator<<(std::ostream &lhs, ArenaDirection e);
 
 typedef struct pose_s {
     uint64_t timeUs;
@@ -46,14 +47,6 @@ typedef struct twist_s {
     float wz;
 } twist_t;
 
-//pose_t transform_pose(const CoordinateSystem co,
-//                      const ArenaDirection co_north,
-//                      const float true_north_deg,
-//                      const UpAxis up_axis,
-//                      const ArenaDirection long_edge,
-//                      const ArenaDirection craft_nose,
-//                      const pose_t newPose);
-
 typedef struct quaternions_s {
     float w;
     float x;
@@ -67,41 +60,68 @@ typedef struct rotationMatrix_s {
 
 void quaternion_of_rotationMatrix(quaternion_t *q, const rotationMatrix_t *r);
 
+inline bool is_valid_pose(const pose_t &p) noexcept
+{
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+        !std::isfinite(p.qx) || !std::isfinite(p.qy) || !std::isfinite(p.qz) || !std::isfinite(p.qw)) {
+        return false;
+    }
+    const float q_norm_sq = p.qx * p.qx + p.qy * p.qy + p.qz * p.qz + p.qw * p.qw;
+    return std::isfinite(q_norm_sq) && (q_norm_sq > 1e-6f);
+}
+
+inline bool is_valid_twist(const twist_t &t) noexcept
+{
+    return std::isfinite(t.vx) && std::isfinite(t.vy) && std::isfinite(t.vz) &&
+           std::isfinite(t.wx) && std::isfinite(t.wy) && std::isfinite(t.wz);
+}
+
 class PoseDifferentiator
 {
-    protected:
-        pose_t _pose;
-        twist_t _unfiltered;
-        bool _valid;
-    public:
-        PoseDifferentiator() : _valid{false} { _pose.qw = 1.; };
-        //~PoseDifferentiator();
-        twist_t getUnfiltered() { return _unfiltered; };
-        virtual twist_t getFiltered() { return _unfiltered; };
-        virtual twist_t apply(pose_t newPose) {
-            // default: no filtering at all
-            newSample(newPose);
-            return _unfiltered;
-        };
+protected:
+    pose_t _pose{0, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f};
+    twist_t _unfiltered{0, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    twist_t _stage1{0, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    twist_t _filtered{0, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float _fBreakVelHz{0.f};
+    float _fBreakRateHz{0.f};
+    float _omegaVel{0.f};     // per-stage break rad/s, 0 = unfiltered
+    float _omegaRate{0.f};    // per-stage break rad/s, 0 = unfiltered
+    float _nominalDtUs{0.f};  // adaptive nominal frame interval [us] for occlusion detection
+    unsigned int _filterOrder{1};
+    bool _valid{false};
+    bool _filterInitialized{false};
 
-    protected:
-        void newSample(pose_t newPose);
+    void updateStageOmegas() noexcept;
+
+public:
+    PoseDifferentiator() = default;
+    virtual ~PoseDifferentiator() = default;
+
+    void setFilterCutoffHz(float fBreakVelHz, float fBreakRateHz);
+    void setFilterOrder(unsigned int order);
+    unsigned int getFilterOrder() const noexcept { return _filterOrder; }
+    bool isFilteringEnabled() const noexcept { return (_omegaVel > 0.f) || (_omegaRate > 0.f); }
+    bool isValid() const noexcept { return _valid; }
+
+    twist_t getUnfiltered() const { return _unfiltered; }
+    virtual twist_t getFiltered() const { return isFilteringEnabled() ? _filtered : _unfiltered; }
+    virtual twist_t apply(const pose_t &newPose)
+    {
+        newSample(newPose);
+        return isFilteringEnabled() ? _filtered : _unfiltered;
+    }
+
+protected:
+    void newSample(const pose_t &newPose);
 };
 
 class FilteredPoseDifferentiator : public PoseDifferentiator
 {
-    private:
-        float _fBreakVel;
-        float _fBreakRate;
-        float _fSample;
-        float _kVel;
-        float _kRate;
-        twist_t _filtered;
-        bool _initialized;
-
-    public:
-        FilteredPoseDifferentiator(float fBreakVel, float fBreakRate, float fSample);
-        twist_t apply(pose_t newPose);
+public:
+    FilteredPoseDifferentiator(float fBreakVelHz, float fBreakRateHz, float fSampleHz = 0.f);
+    twist_t getFiltered() const override { return _filtered; }
+    twist_t apply(const pose_t &newPose) override;
 };
 
-#endif // H_POSE_CALCULATINOS
+#endif // H_POSE_CALCULATIONS

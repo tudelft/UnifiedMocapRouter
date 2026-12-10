@@ -16,62 +16,69 @@
 #ifndef H_AGENT
 #define H_AGENT
 
-//#include <vector>
-#include <boost/program_options.hpp>
+#include <atomic>
+#include <string>
+#include <vector>
 
-#include <iostream>
-#include <csignal>
-#include <thread>
-
+#include "lifecycle.hpp"
+#include "program_options.hpp"
 #include "pose_calculations.hpp"
 #include "rigid_body.hpp"
+#include "time_sync.hpp"
 
 class Agent
 {
-private:
 protected:
-    unsigned int publish_every;
-    float publish_frequency;
-    float publish_duration;
-    CoordinateSystem csys;
-    float true_north_rad;
-    float time_offset;
+    unsigned int publish_every{0};
+    float publish_frequency{0.f};
+    float publish_duration{0.f};
+    CoordinateSystem csys{CoordinateSystem::NED};
+    float true_north_rad{0.f};
+    std::atomic<float> time_offset{0.f};
+    time_sync::SampleTiming current_sample_timing{};
 
     std::vector<unsigned int> streaming_ids;
     std::vector<std::string> streaming_names;
 
-    bool initialized;
+    std::atomic<bool> initialized{false};
+
 public:
-    bool printMessages;
+    std::atomic<bool> printMessages{false};
 
-    Agent();
-    Agent(const Agent &other);
-    ~Agent();
+    Agent() = default;
+    Agent(const Agent &other) = delete;
+    Agent &operator=(const Agent &other) = delete;
+    virtual ~Agent() = default;
 
-    void set_publish_speed( unsigned int div, float freq );
-    void set_csys( CoordinateSystem csys );
-    void set_north( float true_north_rad );
-    void set_time_offset(float time_offset);
-    void new_data_available( std::vector<RigidBody>& RBs );
-    void register_rigid_body(const RigidBody& RB);
+    void set_publish_speed(unsigned int div, float freq);
+    void set_csys(CoordinateSystem csys);
+    void set_north(float true_north_rad);
+    void set_time_offset(float offset);
+    const time_sync::SampleTiming &currentSampleTiming() const noexcept { return current_sample_timing; }
+    void new_data_available(std::vector<RigidBody> &RBs);
+    void register_rigid_body(const RigidBody &RB);
 
     virtual void banner();
     std::string name; // Name of the agent printed in --quiet mode
 
-    /* Virtual Function to be implemented by base classes */
-    // called just before/after start of the publishing thread
-    virtual void pre_start(); 
-    virtual void post_start(); // must be blocking
+    // Lifecycle hooks implemented by derived classes
+    virtual void pre_start();
+    virtual void post_start();
+    virtual void request_stop();
+
     // Extra Program Options
-    virtual void add_extra_po(boost::program_options::options_description &desc);
-    virtual void parse_extra_po(const boost::program_options::variables_map &vm);
+    virtual void add_extra_po(po::options_description &desc);
+    virtual void parse_extra_po(const po::variables_map &vm);
 
     // Publishing functions
-    virtual void print_data(int idx, pose_t& pose, twist_t& twist);
-    virtual bool publish_data(int idx, pose_t& pose, twist_t& twist);
+    virtual void print_data(int idx, pose_t &pose, twist_t &twist);
+    virtual bool publish_data(int idx, pose_t &pose, twist_t &twist);
 
-    inline void togglePrintMessages() { printMessages ^= true; };
+    inline void togglePrintMessages() noexcept
+    {
+        bool prev = printMessages.load(std::memory_order_relaxed);
+        while (!printMessages.compare_exchange_weak(prev, !prev, std::memory_order_relaxed)) {}
+    }
 };
 
-
-#endif //H_AGENT
+#endif // H_AGENT

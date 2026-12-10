@@ -18,30 +18,40 @@
 
 #include "agent.hpp"
 
+#include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <iostream>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
-#include <csignal>
-#include "boost/asio.hpp"
 
-using namespace boost::asio;
+static_assert(offsetof(pose_t, qw) == sizeof(uint64_t) + 6 * sizeof(float) && sizeof(pose_t) <= 40,
+              "pose_t binary UDP wire layout changed");
+static_assert(offsetof(twist_t, wz) == sizeof(uint64_t) + 5 * sizeof(float) && sizeof(twist_t) <= 32,
+              "twist_t binary UDP wire layout changed");
 
 class UdpAgent : public Agent
 {
 public:
-    UdpAgent() : _socket{_io_context}
+    UdpAgent() : _port{5005}, _socket_fd{-1}
     {
-        // do as little setup here as possible. Use pre_start instead
         this->name = "udp";
     }
 
-    ~UdpAgent()
+    ~UdpAgent() override
     {
-        this->_socket.close();
+        if (this->_socket_fd >= 0) {
+            ::close(this->_socket_fd);
+            this->_socket_fd = -1;
+        }
     }
 
     void banner() override
     {
-        // ASCII art generator https://patorjk.com/software/taag/#p=display&f=Small&t=Console%20
-        std::cout<< R"(
+        std::cout << R"(
 ##  _  _  __   __   ##
 ## | | | |   \| _ \ ##
 ## | |_| | |) |  _/ ##
@@ -49,28 +59,27 @@ public:
 ######################)" << std::endl;
     }
 
-    void add_extra_po(boost::program_options::options_description &desc) override
+    void add_extra_po(po::options_description &desc) override
     {
         desc.add_options()
-            ("client_ip,i", boost::program_options::value<std::string>(), "IP to stream the UDP data to.")
-            ("port,p", boost::program_options::value<unsigned short int>(), "UDP Port.")
-            ("ac_id,ac", boost::program_options::value<std::vector<unsigned int>>()->multitoken(), "Optional Aircraft ID corresponding to the rigid body id(s). These ids will be included in the UDP messages")
+            ("client_ip,i", po::value<std::string>(), "IP to stream the UDP data to.")
+            ("port,p", po::value<unsigned short int>(), "UDP Port.")
+            ("ac_id,ac", po::value<std::vector<unsigned int>>()->multitoken(), "Optional Aircraft ID corresponding to the rigid body id(s). These ids will be included in the UDP messages")
         ;
     }
 
-    void parse_extra_po(const boost::program_options::variables_map &vm) override
+    void parse_extra_po(const po::variables_map &vm) override
     {
         if (vm.count("client_ip")) {
             std::string val = vm["client_ip"].as<std::string>();
             std::cout << "UDP client ip " << val << std::endl;
-            this->_client_ip = val;
+            this->_client_ip = std::move(val);
         } else {
-            std::cout << "No UDP client ip passed" << std::endl;
-            std::raise(SIGINT);
+            throw RouterError("No UDP client ip passed");
         }
 
         if (vm.count("port")) {
-            unsigned short int val = vm["port"].as<unsigned short int>();
+            const unsigned short int val = vm["port"].as<unsigned short int>();
             std::cout << "Streaming UDP on port " << val << std::endl;
             this->_port = val;
         } else {
@@ -79,19 +88,18 @@ public:
         }
 
         if (this->streaming_ids.size() > 1) {
-            std::cout << "Number of streaming_ids and ac_ids must be equal to 1 for the udp client. Multiple not (yet) supported"
-                << std::endl;
-            std::raise(SIGINT);
+            throw RouterError("Number of streaming_ids and ac_ids must be equal to 1 for the udp client. Multiple not (yet) supported");
         }
 
-        if(vm.count("ac_id")) {
+        if (vm.count("ac_id")) {
             this->_ac_id = vm["ac_id"].as<std::vector<unsigned int>>();
-            if ( this->_ac_id.size() != this->streaming_ids.size() ) {
-                std::cout << "Number of ac_ids must be equal to streaming_ids" << std::endl;
-                std::raise(SIGINT);
+            if (this->_ac_id.size() != this->streaming_ids.size()) {
+                throw RouterError("Number of ac_ids must be equal to streaming_ids");
             }
             std::cout << "AC IDs set to";
-            for(unsigned int id : this->_ac_id) std::cout << " " << id << " ";
+            for (unsigned int id : this->_ac_id) {
+                std::cout << " " << id << " ";
+            }
             std::cout << std::endl;
         } else {
             this->_ac_id.push_back(0);
@@ -101,26 +109,45 @@ public:
 
     void pre_start() override
     {
-        this->_remote_endpoint = ip::udp::endpoint(ip::make_address(this->_client_ip), this->_port);
-        this->_socket.open(ip::udp::v4());
-        this->initialized = true;
+        std::memset(&this->_remote_endpoint, 0, sizeof(this->_remote_endpoint));
+        this->_remote_endpoint.sin_family = AF_INET;
+        this->_remote_endpoint.sin_port = htons(this->_port);
+        if (::inet_pton(AF_INET, this->_client_ip.c_str(), &this->_remote_endpoint.sin_addr) != 1) {
+            throw RouterError("Invalid UDP client IP address: " + this->_client_ip);
+        }
+
+        this->_socket_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (this->_socket_fd < 0) {
+            throw RouterError(std::string("Failed to open UDP socket: ") + std::strerror(errno));
+        }
+        int broadcast = 1;
+        ::setsockopt(this->_socket_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
+        this->initialized.store(true, std::memory_order_release);
     }
 
-    bool publish_data(int idx, pose_t& pose, twist_t& twist) override
+    bool publish_data(int idx, pose_t &pose, twist_t &twist) override
     {
+        if (idx < 0 || static_cast<size_t>(idx) >= this->_ac_id.size()) {
+            return false;
+        }
         static constexpr size_t Ni = sizeof(this->_ac_id[0]);
         static constexpr size_t Np = sizeof(pose_t);
         static constexpr size_t Nd = sizeof(twist_t);
 
-        uint8_t buf[Ni+Np+Nd];
-        memcpy(buf, &(this->_ac_id[idx]), Ni);
-        memcpy(buf+Ni, &pose, Np);
-        memcpy(buf+Ni+Np, &twist, Nd);
+        uint8_t buf[Ni + Np + Nd];
+        std::memcpy(buf, &(this->_ac_id[static_cast<size_t>(idx)]), Ni);
+        std::memcpy(buf + Ni, &pose, Np);
+        std::memcpy(buf + Ni + Np, &twist, Nd);
 
-        boost::system::error_code err;
-        auto sent = this->_socket.send_to(buffer(buf, Ni+Np+Nd), this->_remote_endpoint, 0, err);
-        if (err.failed()) {
-            std::cout << "Failed with error " << err << std::endl;
+        const ssize_t sent = ::sendto(this->_socket_fd, buf, sizeof(buf), 0,
+                                      reinterpret_cast<const struct sockaddr *>(&this->_remote_endpoint),
+                                      sizeof(this->_remote_endpoint));
+        if (sent < 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - this->_last_err_log >= std::chrono::seconds(1)) {
+                this->_last_err_log = now;
+                std::cout << "UDP sendto error: " << std::strerror(errno) << std::endl;
+            }
             return false;
         }
         return true;
@@ -130,9 +157,9 @@ private:
     std::vector<unsigned int> _ac_id;
     unsigned short int _port;
     std::string _client_ip;
-    io_context _io_context;
-    ip::udp::socket _socket;
-    ip::udp::endpoint _remote_endpoint;
+    int _socket_fd;
+    struct sockaddr_in _remote_endpoint = {};
+    std::chrono::steady_clock::time_point _last_err_log{};
 };
 
 #endif // ifndef UDP_AGENT_HPP

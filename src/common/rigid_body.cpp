@@ -5,143 +5,149 @@
 
 #include <cmath>
 #include <string>
+#include <utility>
 
-RigidBody::RigidBody( unsigned int streaming_id,
-                      ArenaDirection nose_direction ) :
-        RigidBody(streaming_id, std::to_string(streaming_id), nose_direction)
+RigidBody::RigidBody(unsigned int streaming_id, ArenaDirection nose_direction)
+    : RigidBody(streaming_id, std::to_string(streaming_id), nose_direction)
 {
 }
 
-RigidBody::RigidBody( unsigned int streaming_id,
-                      std::string streaming_name,
-                      ArenaDirection nose_direction ) :
-    //velocity_filter_hz{20.f},
-    //rates_filter_hz{10.f},
-    streaming_id{streaming_id},
-    streaming_name{streaming_name},
-    unpublished_samples{0}
+RigidBody::RigidBody(unsigned int streaming_id,
+                     std::string streaming_name,
+                     ArenaDirection nose_direction)
+    : streaming_id{streaming_id}, streaming_name{std::move(streaming_name)}
 {
-    switch(nose_direction)
-    {
+    constexpr float half_pi = 1.57079632679489661923f;
+    constexpr float pi = 3.14159265358979323846f;
+    switch (nose_direction) {
         // left hand pi/2 rotation around Y axis (up)
-        case ArenaDirection::RIGHT: { this->nose_rot_angle = -M_PI/2.0; break; }
+        case ArenaDirection::RIGHT:
+            this->nose_rot_angle = -half_pi;
+            break;
         // no change, because this is what we want to have
-        case ArenaDirection::FAR: { this->nose_rot_angle = 0.0; break; }
+        case ArenaDirection::FAR:
+        case ArenaDirection::TRUE_NORTH:
+            this->nose_rot_angle = 0.0f;
+            break;
         // right hand pi/2 rotation around Y axis (up)
-        case ArenaDirection::LEFT: { this->nose_rot_angle = M_PI/2.0; break; }
+        case ArenaDirection::LEFT:
+            this->nose_rot_angle = half_pi;
+            break;
         // pi rotation around Y
-        case ArenaDirection::NEAR: { this->nose_rot_angle = M_PI; break; }
+        case ArenaDirection::NEAR:
+            this->nose_rot_angle = pi;
+            break;
     }
-    this->poseDiff = PoseDifferentiator(); 
-    //this->poseDiff = FilteredPoseDifferentiator( 
-    //    this->velocity_filter_hz,
-    //    this->rates_filter_hz,
-    //    fSample,
-    //);
+    this->cached_cos_nose = std::cos(this->nose_rot_angle);
+    this->cached_sin_nose = std::sin(this->nose_rot_angle);
+    updateTrigCache(0.0f);
 }
 
-pose_t RigidBody::getPoseIn( CoordinateSystem co, float north_angle )
+void RigidBody::enableDerivativeFiltering(float fBreakVelHz, float fBreakRateHz)
 {
-    float angle = this->nose_rot_angle - north_angle;
+    this->poseDiff.setFilterCutoffHz(fBreakVelHz, fBreakRateHz);
+}
 
-    float nose_rot_qw = cosf(angle/2.f);
-    float nose_rot_qx = 0.f;
-    float nose_rot_qy = 0.f;
-    float nose_rot_qz = sinf(angle/2.f);
+void RigidBody::enableDerivativeFiltering(float fBreakVelHz, float fBreakRateHz, float fSampleHz)
+{
+    (void)fSampleHz;
+    this->poseDiff.setFilterCutoffHz(fBreakVelHz, fBreakRateHz);
+}
 
-    // perform nose rotation as quaternion rotation https://gegcalculators.com/quaternion-multiplication-calculator-online/
-    // result = q_copy * nose_rot  --> use some library here? does boost have quats?
+void RigidBody::setDerivativeFilterOrder(unsigned int order)
+{
+    this->poseDiff.setFilterOrder(order);
+}
+
+pose_t RigidBody::getPoseIn(CoordinateSystem co, float north_angle)
+{
+    updateTrigCache(north_angle);
+
+    // Nose rotation around Z (qx = 0, qy = 0): q_north = q_enu * [cw, 0, 0, cz]
+    const float cw = this->cached_nose_qw;
+    const float cz = this->cached_nose_qz;
     pose_t poseNorth = this->poseENU;
-    poseNorth.qw = this->poseENU.qw * nose_rot_qw - this->poseENU.qx * nose_rot_qx -  this->poseENU.qy * nose_rot_qy - this->poseENU.qz * nose_rot_qz;
-    poseNorth.qx = this->poseENU.qw * nose_rot_qx + this->poseENU.qx * nose_rot_qw +  this->poseENU.qy * nose_rot_qz - this->poseENU.qz * nose_rot_qy;
-    poseNorth.qy = this->poseENU.qw * nose_rot_qy - this->poseENU.qx * nose_rot_qz +  this->poseENU.qy * nose_rot_qw + this->poseENU.qz * nose_rot_qx;
-    poseNorth.qz = this->poseENU.qw * nose_rot_qz + this->poseENU.qx * nose_rot_qy -  this->poseENU.qy * nose_rot_qx + this->poseENU.qz * nose_rot_qw;
+    poseNorth.qw = this->poseENU.qw * cw - this->poseENU.qz * cz;
+    poseNorth.qx = this->poseENU.qx * cw + this->poseENU.qy * cz;
+    poseNorth.qy = this->poseENU.qy * cw - this->poseENU.qx * cz;
+    poseNorth.qz = this->poseENU.qz * cw + this->poseENU.qw * cz;
 
+    const float cn = this->cached_cos_north;
+    const float sn = this->cached_sin_north;
     pose_t poseCo = poseNorth;
-    switch(co)
-    {
+    switch (co) {
         case CoordinateSystem::ENU:
-            // Transform to ENU
-            // do nothing, because thats what we want
-            poseCo.x = +cos(north_angle) * poseNorth.x + sin(north_angle) * poseNorth.y;
-            poseCo.y = -sin(north_angle) * poseNorth.x + cos(north_angle) * poseNorth.y;
+            poseCo.x = cn * poseNorth.x + sn * poseNorth.y;
+            poseCo.y = -sn * poseNorth.x + cn * poseNorth.y;
             poseCo.z = poseNorth.z;
 
-            poseCo.qx = +cos(north_angle) * poseNorth.qx + sin(north_angle) * poseNorth.qy;
-            poseCo.qy = -sin(north_angle) * poseNorth.qx + cos(north_angle) * poseNorth.qy;
+            poseCo.qx = cn * poseNorth.qx + sn * poseNorth.qy;
+            poseCo.qy = -sn * poseNorth.qx + cn * poseNorth.qy;
             poseCo.qz = poseNorth.qz;
             break;
         case CoordinateSystem::NED:
-            // Transform to NED
-            poseCo.x = +cos(north_angle) * poseNorth.y - sin(north_angle) * poseNorth.x;
-            poseCo.y = +sin(north_angle) * poseNorth.y + cos(north_angle) * poseNorth.x;
+            poseCo.x = cn * poseNorth.y - sn * poseNorth.x;
+            poseCo.y = sn * poseNorth.y + cn * poseNorth.x;
             poseCo.z = -poseNorth.z;
 
-            poseCo.qx = +cos(north_angle) * poseNorth.qy - sin(north_angle) * poseNorth.qx;
-            poseCo.qy = +sin(north_angle) * poseNorth.qy + cos(north_angle) * poseNorth.qx;
+            poseCo.qx = cn * poseNorth.qy - sn * poseNorth.qx;
+            poseCo.qy = sn * poseNorth.qy + cn * poseNorth.qx;
             poseCo.qz = -poseNorth.qz;
-            break;
-        default:
             break;
     }
 
     return poseCo;
 }
 
-twist_t RigidBody::getTwistIn( CoordinateSystem co, float north_angle )
+twist_t RigidBody::getTwistIn(CoordinateSystem co, float north_angle)
 {
-    float angle = this->nose_rot_angle - north_angle;
+    updateTrigCache(north_angle);
 
-    float nose_rot_qw = cosf(angle/2.f);
-    float nose_rot_qx = 0.f;
-    float nose_rot_qy = 0.f;
-    float nose_rot_qz = sinf(angle/2.f);
+    const float cn = this->cached_cos_north;
+    const float sn = this->cached_sin_north;
+    const float cb = this->cached_cos_nose;
+    const float sb = this->cached_sin_nose;
 
-    // dont know how to do this for body rates
-    twist_t twistNorth = this->twistENU;
-    twistNorth.wx = 0.f;
-    twistNorth.wy = 0.f;
-    twistNorth.wz = 0.f;
-    //twistNorth.qw = this->twistENU.qw * nose_rot_qw - this->twistENU.qx * nose_rot_qx -  this->twistENU.qy * nose_rot_qy - this->twistENU.qz * nose_rot_qz;
-    //twistNorth.qx = this->twistENU.qw * nose_rot_qx + this->twistENU.qx * nose_rot_qw +  this->twistENU.qy * nose_rot_qz - this->twistENU.qz * nose_rot_qy;
-    //twistNorth.qy = this->twistENU.qw * nose_rot_qy - this->twistENU.qx * nose_rot_qz +  this->twistENU.qy * nose_rot_qw + this->twistENU.qz * nose_rot_qx;
-    //twistNorth.qz = this->twistENU.qw * nose_rot_qz + this->twistENU.qx * nose_rot_qy -  this->twistENU.qy * nose_rot_qx + this->twistENU.qz * nose_rot_qw;
+    // Transform body angular rates from Motive creation frame B0 to nose-aligned RFU body frame.
+    // Under q_ENU = q_z(-north/2) * q_0 * q_z(nose/2), world north_angle cancels out identically.
+    const float wx_rfu = cb * this->twistENU.wx + sb * this->twistENU.wy;
+    const float wy_rfu = -sb * this->twistENU.wx + cb * this->twistENU.wy;
+    const float wz_rfu = this->twistENU.wz;
 
-    twist_t twistCo = twistNorth;
-    switch(co)
-    {
+    twist_t twistCo = this->twistENU;
+
+    switch (co) {
         case CoordinateSystem::ENU:
-            // Transform to ENU
-            // do nothing, because thats what we want
-            twistCo.vx = +cos(north_angle) * twistNorth.vx + sin(north_angle) * twistNorth.vy;
-            twistCo.vy = -sin(north_angle) * twistNorth.vx + cos(north_angle) * twistNorth.vy;
-            twistCo.vz = twistNorth.vz;
+            twistCo.vx = cn * this->twistENU.vx + sn * this->twistENU.vy;
+            twistCo.vy = -sn * this->twistENU.vx + cn * this->twistENU.vy;
+            twistCo.vz = this->twistENU.vz;
 
-            //twistCo.qx = +cos(north_angle) * twistNorth.qx + sin(north_angle) * twistNorth.qy;
-            //twistCo.qy = -sin(north_angle) * twistNorth.qx + cos(north_angle) * twistNorth.qy;
-            //twistCo.qz = twistNorth.qz;
+            twistCo.wx = wx_rfu;
+            twistCo.wy = wy_rfu;
+            twistCo.wz = wz_rfu;
             break;
         case CoordinateSystem::NED:
-            // Transform to NED
-            twistCo.vx = +cos(north_angle) * twistNorth.vy - sin(north_angle) * twistNorth.vx;
-            twistCo.vy = +sin(north_angle) * twistNorth.vy + cos(north_angle) * twistNorth.vx;
-            twistCo.vz = -twistNorth.vz;
+            twistCo.vx = cn * this->twistENU.vy - sn * this->twistENU.vx;
+            twistCo.vy = sn * this->twistENU.vy + cn * this->twistENU.vx;
+            twistCo.vz = -this->twistENU.vz;
 
-            //twistCo.qx = +cos(north_angle) * twistNorth.qy - sin(north_angle) * twistNorth.qx;
-            //twistCo.qy = +sin(north_angle) * twistNorth.qy + cos(north_angle) * twistNorth.qx;
-            //twistCo.qz = -twistNorth.qz;
-            break;
-        default:
+            // RFU (Right-Forward-Up) -> FRD (Forward-Right-Down) body rates (p, q, r)
+            twistCo.wx = wy_rfu;
+            twistCo.wy = wx_rfu;
+            twistCo.wz = -wz_rfu;
             break;
     }
 
     return twistCo;
 }
 
-void RigidBody::setNewPoseENU_NorthFarSide(pose_t& newPose)
+void RigidBody::setNewPoseENU_NorthFarSide(const pose_t &newPose, time_sync::SampleTiming timing)
 {
     this->poseENU = newPose;
     this->twistENU = this->poseDiff.apply(newPose);
-    this->unpublished_samples++;
     this->latest_sample_time = newPose.timeUs;
+    this->latest_sample_timing = timing;
+    if (this->poseDiff.isValid()) {
+        this->unpublished_samples++;
+    }
 }

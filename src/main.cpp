@@ -13,9 +13,15 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-#include <boost/filesystem.hpp>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <strings.h>
 
+#include "lifecycle.hpp"
 #include "unified_mocap_router.hpp"
+#include "version_info.hpp"
 #include "mocap.hpp"
 #include "agent.hpp"
 
@@ -64,17 +70,10 @@
     #include "rclcpp/rclcpp.hpp"
 #endif
 
-namespace{
-    std::function<void(int)> shutdown_handler;
-    void signal_handler(int signal) { shutdown_handler(signal); }
-}
-
 static void print_usage(char const *prog_name) {
-
-    // TODO: highlight that a general --help is not avaialble,
-    //       you have to pass MOCAP and AGENT to get specific help
-    printf("\nUsage: %s MOCAP AGENT [-h|--help] [options]\n\n", prog_name);
-    printf("NOTE: A general --help is not available. Specify MOCAP and AGENT, followed by -h/--help!\n\n");
+    printf("%s\n", UMR_VERSION_STRING);
+    printf("\nUsage: %s [-v|--version] | MOCAP AGENT [-h|--help] [options]\n\n", prog_name);
+    printf("NOTE: Specify -v/--version for version info, or MOCAP and AGENT followed by -h/--help for agent options!\n\n");
     printf("Available MOCAPs: ");
 #ifdef USE_MOCAP_TEST
     printf("test ");
@@ -112,112 +111,130 @@ static void print_usage(char const *prog_name) {
     printf("\n\n");
 }
 
+static bool is_version_flag(const char *arg) noexcept
+{
+    return arg != nullptr && (std::strcmp(arg, "-v") == 0 || std::strcmp(arg, "--version") == 0);
+}
+
 int main(int argc, char const *argv[])
 {
+    if ((argc >= 2 && is_version_flag(argv[1])) || (argc == 3 && is_version_flag(argv[2]))) {
+        std::cout << UMR_VERSION_STRING << std::endl;
+        return 0;
+    }
+
     if (argc < 3) {
         print_usage(argv[0]);
         return 1;
     }
 
-    Mocap* mocap = nullptr;
+    lifecycle::install_signal_handlers();
+
+    bool ros2_initialized = false;
+    int exit_code = 0;
+
+    try {
+        // Declare agent BEFORE mocap so mocap is destroyed FIRST (stopping any
+        // background receive/callback threads before agent resources close).
+        std::unique_ptr<Agent> agent;
+        std::unique_ptr<Mocap> mocap;
+
 #ifdef USE_MOCAP_TEST
-    if (strcasecmp(argv[1], "test") == 0) {
-        mocap = new TestMocap();
-    } else
+        if (strcasecmp(argv[1], "test") == 0) {
+            mocap = std::make_unique<TestMocap>();
+        } else
 #endif
 #ifdef USE_MOCAP_OPTITRACK
-    if (strcasecmp(argv[1], "optitrack") == 0) {
-        mocap = new OptiTrackMocap();
-    } else
+        if (strcasecmp(argv[1], "optitrack") == 0) {
+            mocap = std::make_unique<OptiTrackMocap>();
+        } else
 #endif
 #ifdef USE_MOCAP_QUALISYS
-    if (strcasecmp(argv[1], "qualisys") == 0) {
-        mocap = new QualisysMocap();
-    } else
+        if (strcasecmp(argv[1], "qualisys") == 0) {
+            mocap = std::make_unique<QualisysMocap>();
+        } else
 #endif
-    {
-        std::cout << "Support for Mocap '" << argv[1] << "' has not been compiled into the program. exiting." << std::endl;
-        print_usage(argv[0]);
-        return 1;
-    }
+        {
+            std::cout << "Support for Mocap '" << argv[1] << "' has not been compiled into the program. exiting." << std::endl;
+            print_usage(argv[0]);
+            lifecycle::cleanup();
+            return 1;
+        }
 
-
-    Agent* agent = nullptr;
 #ifdef USE_AGENT_CONSOLE
-    if (strcasecmp(argv[2], "console") == 0) {
-        agent = new ConsoleAgent();
-    } else
+        if (strcasecmp(argv[2], "console") == 0) {
+            agent = std::make_unique<ConsoleAgent>();
+        } else
 #endif
 #ifdef USE_AGENT_IVY
-    if (strcasecmp(argv[2], "ivy") == 0) {
-        agent = new IvyAgent();
-    } else 
+        if (strcasecmp(argv[2], "ivy") == 0) {
+            agent = std::make_unique<IvyAgent>();
+        } else
 #endif
 #ifdef USE_AGENT_UDP
-    if (strcasecmp(argv[2], "udp") == 0) {
-        agent = new UdpAgent();
-    } else 
+        if (strcasecmp(argv[2], "udp") == 0) {
+            agent = std::make_unique<UdpAgent>();
+        } else
 #endif
 #ifdef USE_AGENT_MAVLINK
-    if (strcasecmp(argv[2], "mavlink") == 0) {
-        agent = new MavlinkAgent();
-    } else 
+        if (strcasecmp(argv[2], "mavlink") == 0) {
+            agent = std::make_unique<MavlinkAgent>();
+        } else
 #endif
 #ifdef USE_AGENT_LOG
-    if (strcasecmp(argv[2], "log") == 0) {
-        agent = new LogAgent();
-    } else 
+        if (strcasecmp(argv[2], "log") == 0) {
+            agent = std::make_unique<LogAgent>();
+        } else
 #endif
-#ifdef USE_AGENT_ROS2   
-    if (strcasecmp(argv[2], "ros2") == 0) {
-        // Init ROS2
-        rclcpp::init(argc-2, argv+2);
-
-        // Disable Default logger
-        rclcpp::get_logger("rclcpp").set_level(rclcpp::Logger::Level::Error);
-
-        // Init agent
-        agent = new ROS2Agent();
-    } else
+#ifdef USE_AGENT_ROS2
+        if (strcasecmp(argv[2], "ros2") == 0) {
+            rclcpp::InitOptions init_opts;
+            init_opts.shutdown_on_signal(false);
+            rclcpp::init(argc - 2, argv + 2, init_opts);
+            lifecycle::install_signal_handlers();
+            ros2_initialized = true;
+            rclcpp::get_logger("rclcpp").set_level(rclcpp::Logger::Level::Error);
+            agent = std::make_unique<ROS2Agent>();
+        } else
 #endif
 #ifdef USE_AGENT_ROS2PX4
-    if (strcasecmp(argv[2], "ros2px4") == 0) {
-        // Init ROS2
-        rclcpp::init(argc-2, argv+2);
-
-        // Disable Default logger
-        rclcpp::get_logger("rclcpp").set_level(rclcpp::Logger::Level::Error);
-
-        // Init agent
-        agent = new ROS2PX4Agent();
-    } else
+        if (strcasecmp(argv[2], "ros2px4") == 0) {
+            rclcpp::InitOptions init_opts;
+            init_opts.shutdown_on_signal(false);
+            rclcpp::init(argc - 2, argv + 2, init_opts);
+            lifecycle::install_signal_handlers();
+            ros2_initialized = true;
+            rclcpp::get_logger("rclcpp").set_level(rclcpp::Logger::Level::Error);
+            agent = std::make_unique<ROS2PX4Agent>();
+        } else
 #endif
-    {
-        std::cout << "Support for agent '" << argv[2] << "' was not compiled into the program. exiting." << std::endl;
-        print_usage(argv[0]);
-        return 1;
+        {
+            std::cout << "Support for agent '" << argv[2] << "' was not compiled into the program. exiting." << std::endl;
+            print_usage(argv[0]);
+            lifecycle::cleanup();
+            return 1;
+        }
+
+        UnifiedMocapRouter router(mocap.get(), agent.get());
+        exit_code = router.start(argc - 2, argv + 2);
+    } catch (const RouterError &e) {
+        if (e.what()[0] != '\0') {
+            std::cerr << e.what() << std::endl;
+        }
+        exit_code = 1;
+    } catch (const std::exception &e) {
+        std::cerr << "Fatal error: " << e.what() << std::endl;
+        exit_code = 1;
     }
 
-
-    // enroll shutdown handler
-    boost::filesystem::path p(argv[0]);
-    shutdown_handler = [p, argv](int signum)
-    { 
-        std::cout << "Shutting down..." << std::endl;
-#if defined(USE_AGENT_ROS2) || defined(USE_AGENT_ROS2PX4)  
-        if (strcasecmp(argv[2], "ros2") == 0 || strcasecmp(argv[2], "ros2px4") == 0 ) {
-            rclcpp::shutdown();
-        }
+#if defined(USE_AGENT_ROS2) || defined(USE_AGENT_ROS2PX4)
+    if (ros2_initialized && rclcpp::ok()) {
+        rclcpp::shutdown();
+    }
+#else
+    (void)ros2_initialized;
 #endif
-        _exit(0); // very ugly
-    };
 
-	signal(SIGINT, signal_handler);
-
-
-    // construct and run mocap-router
-    UnifiedMocapRouter router = UnifiedMocapRouter(mocap, agent);
-    router.start(argc-2, argv+2); // pointer arithmetic magic
-
-    return 0;
+    lifecycle::cleanup();
+    return exit_code;
 }

@@ -14,22 +14,33 @@
 # You should have received a copy of the GNU General Public License along
 # with this program. If not, see <https://www.gnu.org/licenses/>.
 
+# Resolve repository root regardless of current working directory
+UMR_ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
 # Check if ROS 2 is installed by checking for the existence of /opt/ros
 if [ -d /opt/ros ]; then
-    # Find the first directory under /opt/ros
-    ros_distro=$(ls /opt/ros | head -n 1)
+    ros_distro=""
+    for candidate in kilted jazzy iron humble galactic foxy; do
+        if [ -f "/opt/ros/${candidate}/setup.bash" ]; then
+            ros_distro="${candidate}"
+            break
+        fi
+    done
+    if [ -z "${ros_distro}" ]; then
+        ros_distro="$(ls /opt/ros | head -n 1)"
+    fi
 
-    # Source the setup.bash of the detected ROS 2 distro
-    if [ -n "$ros_distro" ]; then
-        source /opt/ros/$ros_distro/setup.bash
-        echo "Sourced ROS 2 $ros_distro setup."
+    if [ -n "${ros_distro}" ] && [ -f "/opt/ros/${ros_distro}/setup.bash" ]; then
+        # shellcheck disable=SC1090
+        source "/opt/ros/${ros_distro}/setup.bash"
+        echo "Sourced ROS 2 ${ros_distro} setup."
     else
-        echo "No ROS 2 distribution found under /opt/ros."
-        exit 1
+        echo "No ROS 2 distribution found under /opt/ros." >&2
+        return 1 2>/dev/null || exit 1
     fi
 else
-    echo "ROS 2 is not installed on this machine."
-    exit 1
+    echo "ROS 2 is not installed on this machine." >&2
+    return 1 2>/dev/null || exit 1
 fi
 
-export LD_LIBRARY_PATH=../build/_deps/px4_msgs-build:${LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH="${UMR_ROOT_DIR}/build/_deps/px4_msgs-build${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

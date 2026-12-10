@@ -16,45 +16,40 @@
 #ifndef H_OPTITRACK_MOCAP
 #define H_OPTITRACK_MOCAP
 
-#include <vector>
-#include <mutex>
-#include <boost/program_options.hpp>
-#include <boost/algorithm/string.hpp>
-#include <algorithm> // For std::find
-
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
-#include <csignal>
-#include <thread>
-#include <inttypes.h>
-
-#include <unistd.h>
-#include <termios.h>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include <NatNetTypes.h>
 #include <NatNetCAPI.h>
 #include <NatNetClient.h>
 #include <NatNetRequests.h>
 
-namespace po = boost::program_options;
+enum UpAxis { NOTDETECTED = -1, X = 0, Y, Z };
 
-enum UpAxis { NOTDETECTED=-1, X=0, Y, Z };
-
-std::ostream& operator<<(std::ostream& lhs, ErrorCode e) {
-    switch(e) {
-    case ErrorCode_OK: lhs <<               "OK"; break;
-    case ErrorCode_Internal: lhs <<         "Internal"; break;
-    case ErrorCode_External: lhs <<         "External"; break;
-    case ErrorCode_Network: lhs <<          "Network"; break;
-    case ErrorCode_Other: lhs <<            "Other"; break;
-    case ErrorCode_InvalidArgument: lhs <<  "InvalidArgument"; break;
+inline std::ostream &operator<<(std::ostream &lhs, ErrorCode e)
+{
+    switch (e) {
+    case ErrorCode_OK: lhs << "OK"; break;
+    case ErrorCode_Internal: lhs << "Internal"; break;
+    case ErrorCode_External: lhs << "External"; break;
+    case ErrorCode_Network: lhs << "Network"; break;
+    case ErrorCode_Other: lhs << "Other"; break;
+    case ErrorCode_InvalidArgument: lhs << "InvalidArgument"; break;
     case ErrorCode_InvalidOperation: lhs << "InvalidOperation"; break;
-    case ErrorCode_InvalidSize: lhs <<      "InvalidSize"; break;
+    case ErrorCode_InvalidSize: lhs << "InvalidSize"; break;
+    default: lhs << "Unknown(" << static_cast<int>(e) << ")"; break;
     }
     return lhs;
-} 
+}
 
-std::ostream& operator<<(std::ostream& lhs, UpAxis e) {
-    switch(e) {
+inline std::ostream &operator<<(std::ostream &lhs, UpAxis e)
+{
+    switch (e) {
     case NOTDETECTED: lhs << "NOTDETECTED"; break;
     case X: lhs << "X"; break;
     case Y: lhs << "Y"; break;
@@ -63,21 +58,23 @@ std::ostream& operator<<(std::ostream& lhs, UpAxis e) {
     return lhs;
 }
 
-void NATNET_CALLCONV DataHandler(sFrameOfMocapData* data, void* pUserData);
+inline void NATNET_CALLCONV DataHandler(sFrameOfMocapData *data, void *pUserData);
 
 class OptiTrackMocap : public Mocap
 {
 public:
     OptiTrackMocap()
     {
-        // setup work, but as little as possible
-        this->pClient = new NatNetClient();
         this->name = "optitrack";
     }
 
-    ~OptiTrackMocap()
+    ~OptiTrackMocap() override
     {
-        // cleanup if necessary
+        if (this->pClient) {
+            this->pClient->SetFrameReceivedCallback(nullptr, nullptr);
+            this->pClient->Disconnect();
+            this->pClient.reset();
+        }
     }
 
     void banner() override
@@ -92,55 +89,38 @@ public:
 #############################################)";
     }
 
-    void add_extra_po(boost::program_options::options_description &desc) override
+    void add_extra_po(po::options_description &desc) override
     {
         // add extra commandlien options if you need to.
         // avoid those already used in UnifiedMocapRouter::read_po()
         //desc.add_options()
-        //    ("dontmindme,d", boost::program_options::value<std::string>(), "Optimal extra argument for demonstration purposes")
-        //    ("listofint,i", boost::program_options::value<std::vector<unsigned int>>()->multitopken(), "Optional list of values for demonstration purposes")
+        //    ("dontmindme,d", po::value<std::string>(), "Optimal extra argument for demonstration purposes")
+        //    ("listofint,i", po::value<std::vector<unsigned int>>()->multitoken(), "Optional list of values for demonstration purposes")
         //;
         desc.add_options()
             ("long_edge,l", po::value<std::string>(), "direction of long edge during Motive ground-plane calibration [right, far, left, near]")
         ;
     }
 
-    void parse_extra_po(const boost::program_options::variables_map &vm) override
+    void parse_extra_po(const po::variables_map &vm) override
     {
-        if(vm.count("long_edge"))
-        {
-            //if (this->co == CoordinateSystem::UNCHANGED) {
-            //    std::cout << "Can only specify --long_edge/-l when coordinate system is not UNCHANGED. Exiting" << std::endl;
-            //    std::raise(SIGINT);
-            //}
+        if (vm.count("long_edge")) {
             std::string le = vm["long_edge"].as<std::string>();
-            boost::algorithm::to_lower(le);
+            po::to_lower(le);
 
-            if(le.compare("right") == 0)
-            {
+            if (le == "right") {
                 this->long_edge = ArenaDirection::RIGHT;
-            }
-            else if(le.compare("far") == 0)
-            {
+            } else if (le == "far") {
                 this->long_edge = ArenaDirection::FAR;
-            }
-            else if (le.compare("left") == 0)
-            {
+            } else if (le == "left") {
                 this->long_edge = ArenaDirection::LEFT;
-            }
-            else if (le.compare("near") == 0)
-            {
+            } else if (le == "near") {
                 this->long_edge = ArenaDirection::NEAR;
-            }
-            else
-            {
-                std::cout << "Long Edge Direction " << le << " not definied. Exiting" << std::endl;
-                std::raise(SIGINT);
+            } else {
+                throw RouterError("Long Edge Direction " + le + " not defined. Exiting");
             }
             std::cout << "Long Edge direction set to " << this->long_edge << std::endl;
-        }
-        else
-        {
+        } else {
             std::cout << "Long Edge direction not set, defaulting to "
                       << this->long_edge << std::endl;
         }
@@ -172,50 +152,54 @@ public:
 
         } else if (n > 1) {
             std::cout << "Failed: more than 1 server found:" << std::endl;
-            for (int i=0; i<MAX_DISCOVERY; i++) {
-                if (i >= n) { break; }
+            for (int i = 0; i < static_cast<int>(MAX_DISCOVERY) && i < n; i++) {
                 std::cout << availableServers[i].serverAddress << std::endl;
             }
             std::cout << "Make sure you are connected by ethernet OR wi-fi, but not both" << std::endl;
             return ErrorCode_Network;
-
         }
 
         std::cout << "Successful!" << std::endl;
 
-        this->connectParams.connectionType\
-            = availableServers[0].serverDescription.ConnectionMulticast ? ConnectionType_Multicast : ConnectionType_Unicast;
+        this->connectParams = {};
+        this->connectParams.connectionType =
+            availableServers[0].serverDescription.ConnectionMulticast ? ConnectionType_Multicast : ConnectionType_Unicast;
         this->connectParams.serverCommandPort = availableServers[0].serverCommandPort;
         this->connectParams.serverDataPort = availableServers[0].serverDescription.ConnectionDataPort;
         this->connectParams.serverAddress = availableServers[0].serverAddress;
         this->connectParams.localAddress = availableServers[0].localAddress;
 
-        char mcastAddress[kNatNetIpv4AddrStrLenMax];
-        snprintf(
-            mcastAddress, sizeof mcastAddress,
-            "%" PRIu8 ".%" PRIu8".%" PRIu8".%" PRIu8"",
+        char mcastBuf[kNatNetIpv4AddrStrLenMax];
+        std::snprintf(
+            mcastBuf, sizeof(mcastBuf),
+            "%" PRIu8 ".%" PRIu8 ".%" PRIu8 ".%" PRIu8,
             availableServers[0].serverDescription.ConnectionMulticastAddress[0],
             availableServers[0].serverDescription.ConnectionMulticastAddress[1],
             availableServers[0].serverDescription.ConnectionMulticastAddress[2],
             availableServers[0].serverDescription.ConnectionMulticastAddress[3]
         );
-        this->connectParams.multicastAddress = mcastAddress;
+        this->multicastAddress = mcastBuf;
+        this->connectParams.multicastAddress = this->multicastAddress.c_str();
+
+        if (!this->pClient) {
+            this->pClient = std::make_unique<NatNetClient>();
+        }
 
         std::cout << std::endl << "Attempting connection to " << this->connectParams.serverAddress << "... ";
         ret = this->pClient->Connect(this->connectParams);
         if (ret == ErrorCode_OK) {
-            std::cout<<"Successful!"<<std::endl;
+            std::cout << "Successful!" << std::endl;
         } else {
-            std::cout<<"Failed with unknown error code "<< ret <<std::endl;
+            std::cout << "Failed with unknown error code " << ret << std::endl;
             return ret;
         }
 
-        void* response;
-        int nBytes;
+        void *response = nullptr;
+        int nBytes = 0;
 
         // detect host clock settings (for accurate time calcs and version detection)
-        std::cout<<"Detecting Server Configuration.. ";
-        memset( &(this->serverConfig), 0, sizeof( this->serverConfig ) );
+        std::cout << "Detecting Server Configuration.. ";
+        std::memset(&(this->serverConfig), 0, sizeof(this->serverConfig));
         ret = this->pClient->GetServerDescription(&(this->serverConfig));
         if (ret == ErrorCode_OK) {
             std::cout << "Done" << std::endl;
@@ -227,15 +211,20 @@ public:
         // abort if unsupported NatNetVersion
         if (this->serverConfig.NatNetVersion[0] < 3) {
             std::cout << "ERROR: NatNet Version < 3 detected. Use Motive 2.x or newer"
-                << std::endl;
+                      << std::endl;
             return ErrorCode::ErrorCode_External;
         }
 
         // detect up axis
-        std::cout<<"Detecting up axis... ";
+        std::cout << "Detecting up axis... ";
         ret = this->pClient->SendMessageAndWait("GetProperty,,Up Axis", &response, &nBytes);
-        if (ret == ErrorCode_OK) {
-            this->up_axis = static_cast<UpAxis>( ((char*)response)[0] - '0' );
+        if (ret == ErrorCode_OK && response != nullptr && nBytes > 0) {
+            const int axis_val = static_cast<const char *>(response)[0] - '0';
+            if (axis_val >= 0 && axis_val <= 2) {
+                this->up_axis = static_cast<UpAxis>(axis_val);
+            } else {
+                this->up_axis = UpAxis::NOTDETECTED;
+            }
             std::cout << this->up_axis << std::endl;
         } else {
             std::cout << "Error code " << ret << std::endl;
@@ -258,15 +247,44 @@ public:
         return ErrorCode_OK;
     }
 
-    void set_time_offset(uint64_t cam_time) override 
+    void set_time_offset(uint64_t cam_time) override
     {
-        this->agent->set_time_offset(this->pClient->SecondsSinceHostTimestamp(cam_time));
+        if (this->agent && this->pClient) {
+            this->agent->set_time_offset(
+                static_cast<float>(this->pClient->SecondsSinceHostTimestamp(cam_time)));
+        }
     }
 
-    void data_handler(sFrameOfMocapData* data)
+    void data_handler(sFrameOfMocapData *data)
     {
-        // get timestamp
-        uint64_t timeAtExpoUs = data->CameraMidExposureTimestamp / (this->serverConfig.HighResClockFrequency * 1e-6);
+        if (!data || !this->agent || lifecycle::shutdown_requested()) {
+            return;
+        }
+        const uint64_t rx_steady_ns = time_sync::steady_now_ns();
+        const double clk_hz = static_cast<double>(this->serverConfig.HighResClockFrequency);
+        const uint64_t timeAtExpoUs =
+            (clk_hz > 0.0) ? static_cast<uint64_t>(data->CameraMidExposureTimestamp / (clk_hz * 1e-6)) : 0ULL;
+
+        // Bit 2 of params: 0 = Live mode, 1 = Edit/Replay (.tak) mode
+        const bool is_live_mode = (data->params & 0x04) == 0;
+        time_sync::SampleTiming frame_timing{};
+        if (is_live_mode && this->pClient) {
+            const double age_s = this->pClient->SecondsSinceHostTimestamp(data->CameraMidExposureTimestamp);
+            if (std::isfinite(age_s) && age_s >= 0.0 && age_s <= 1.0) {
+                const uint64_t age_ns = static_cast<uint64_t>(age_s * 1.0e9);
+                const uint64_t exp_ns = (rx_steady_ns > age_ns) ? (rx_steady_ns - age_ns) : 1ULL;
+                frame_timing = time_sync::SampleTiming{exp_ns, true};
+                this->agent->set_time_offset(static_cast<float>(age_s));
+            }
+        }
+        if (!frame_timing.valid) {
+            frame_timing = this->fallback_clock_sync.estimate(timeAtExpoUs, rx_steady_ns);
+            const double age_s =
+                (rx_steady_ns > frame_timing.exposureSteadyNs)
+                    ? (static_cast<double>(rx_steady_ns - frame_timing.exposureSteadyNs) * 1.0e-9)
+                    : 0.0;
+            this->agent->set_time_offset(static_cast<float>(age_s));
+        }
 
         // loop over bodies in frame and process the ones we listen to
         bool anyTracked = false;
@@ -301,6 +319,9 @@ public:
                 data->RigidBodies[i].qz,
                 data->RigidBodies[i].qw,
             };
+            if (!is_valid_pose(newPose)) {
+                continue;
+            }
 
             pose_t newPoseYUP = newPose;
 
@@ -334,88 +355,76 @@ public:
                     break;
                 case UpAxis::NOTDETECTED:
                 default:
-                    // The up axis is not known. Abort
                     std::cerr << "The up-axis is not detected. Aborting." << std::endl;
-                    std::raise(SIGINT);
-                    break;
+                    lifecycle::request_shutdown();
+                    return;
             }
 
             // convert yup to ENU with east being the long edge of the calib triangle
             pose_t newPoseENU_longEdgeEast = {
                 timeAtExpoUs,
-                .x = newPoseYUP.z, newPoseYUP.x, newPoseYUP.y,
-                .qx = newPoseYUP.qz, .qy = newPoseYUP.qx, .qz = newPoseYUP.qy, .qw = newPoseYUP.qw,
+                newPoseYUP.z, newPoseYUP.x, newPoseYUP.y,
+                newPoseYUP.qz, newPoseYUP.qx, newPoseYUP.qy, newPoseYUP.qw,
             };
 
             pose_t newPoseENU_northFarSide = newPoseENU_longEdgeEast;
 
-            switch(long_edge)
+            switch (long_edge)
             {
-
                 case ArenaDirection::RIGHT:
-                    // We do nothing because this is what we want to have
+                case ArenaDirection::TRUE_NORTH:
                     break;
                 case ArenaDirection::FAR:
-                    // Rotate to align in the yaw plane
                     newPoseENU_northFarSide.y = newPoseENU_longEdgeEast.x;
                     newPoseENU_northFarSide.x = -newPoseENU_longEdgeEast.y;
-
                     newPoseENU_northFarSide.qy = newPoseENU_longEdgeEast.qx;
                     newPoseENU_northFarSide.qx = -newPoseENU_longEdgeEast.qy;
                     break;
                 case ArenaDirection::LEFT:
-                    // Rotate to align in the yaw plane
                     newPoseENU_northFarSide.y = -newPoseENU_longEdgeEast.y;
                     newPoseENU_northFarSide.x = -newPoseENU_longEdgeEast.x;
-
                     newPoseENU_northFarSide.qy = -newPoseENU_longEdgeEast.qy;
                     newPoseENU_northFarSide.qx = -newPoseENU_longEdgeEast.qx;
                     break;
                 case ArenaDirection::NEAR:
-                    // Rotate to align in the yaw plane
                     newPoseENU_northFarSide.y = -newPoseENU_longEdgeEast.x;
                     newPoseENU_northFarSide.x = newPoseENU_longEdgeEast.y;
-
                     newPoseENU_northFarSide.qy = -newPoseENU_longEdgeEast.qx;
                     newPoseENU_northFarSide.qx = newPoseENU_longEdgeEast.qy;
                     break;
             }
 
-            theRb->setNewPoseENU_NorthFarSide( newPoseENU_northFarSide );
+            theRb->setNewPoseENU_NorthFarSide(newPoseENU_northFarSide, frame_timing);
         }
 
-        if ( this->agent->printMessages && !anyTracked ) {
-            std::cout << "Received NatNet data for " << data->nRigidBodies << " rigid bodies for host time: " << timeAtExpoUs << "us";
-            //if (!anyTracked) {
-                std::cout << ", but none are tracked";
-            //}
-            std::cout << std::endl;
+        if (this->agent->printMessages.load(std::memory_order_relaxed) && !anyTracked) {
+            std::cout << "Received NatNet data for " << data->nRigidBodies
+                      << " rigid bodies for host time: " << timeAtExpoUs
+                      << "us, but none are tracked" << std::endl;
         }
 
         if (anyTracked) {
-            // internally, we still check if there _actually_ is a new sample
-            // for each rigid body
-            this->agent->new_data_available( this->RBs );
+            this->agent->new_data_available(this->RBs);
         }
-
-        return;
     }
 
 private:
-    NatNetClient* pClient;
-    sNatNetClientConnectParams connectParams;
-    sServerDescription serverConfig;
-    UpAxis up_axis;
-    CoordinateSystem co;
-    ArenaDirection long_edge;
+    std::unique_ptr<NatNetClient> pClient;
+    std::string multicastAddress;
+    sNatNetClientConnectParams connectParams = {};
+    sServerDescription serverConfig = {};
+    UpAxis up_axis{UpAxis::NOTDETECTED};
+    ArenaDirection long_edge{ArenaDirection::RIGHT};
+    time_sync::MinDelayClockSync fallback_clock_sync{4000000ULL}; // 4 ms nominal camera+solve floor
 };
 
-void NATNET_CALLCONV DataHandler(sFrameOfMocapData* data, void* pUserData) {
-    OptiTrackMocap* that = (OptiTrackMocap*) pUserData;
+inline void NATNET_CALLCONV DataHandler(sFrameOfMocapData *data, void *pUserData)
+{
+    if (!data || !pUserData) {
+        return;
+    }
+    auto *that = static_cast<OptiTrackMocap *>(pUserData);
     that->data_handler(data);
-
-    // Update time delay to agent
-    that->set_time_offset(data->CameraMidExposureTimestamp);
-};
+}
 
 #endif // H_OPTITRACK_MOCAP

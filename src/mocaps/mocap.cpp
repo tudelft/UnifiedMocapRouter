@@ -16,34 +16,16 @@
 #include "mocap.hpp"
 #include "pose_calculations.hpp"
 
-Mocap::Mocap()
-{
-    // this->name = "mocap";
-}
-
-Mocap::Mocap(const Mocap &other)
-{
-    (void) other;
-    std::cerr << "Copy constructor for Mocap not supported. Exiting." << std::endl;
-    std::raise(SIGINT);
-}
-
-Mocap::~Mocap()
-{
-}
-
 void Mocap::banner()
 {
 }
 
-// Non-action implementation of the virtual function to make the implementation optional
-void Mocap::add_extra_po(boost::program_options::options_description &desc)
+void Mocap::add_extra_po(po::options_description &desc)
 {
     (void)desc;
 }
 
-// Non-action implementation of the virtual function to make the implementation optional
-void Mocap::parse_extra_po(const boost::program_options::variables_map &vm)
+void Mocap::parse_extra_po(const po::variables_map &vm)
 {
     (void)vm;
 }
@@ -55,5 +37,6 @@ int Mocap::connect()
 
 void Mocap::set_time_offset(uint64_t cam_time)
 {
+    (void)cam_time;
 }
 

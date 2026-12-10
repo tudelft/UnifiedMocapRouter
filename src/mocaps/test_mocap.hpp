@@ -16,39 +16,30 @@
 #ifndef H_TEST_MOCAP
 #define H_TEST_MOCAP
 
-#include <vector>
-#include <mutex>
-#include <boost/program_options.hpp>
-
-#include <iostream>
-#include <csignal>
-#include <thread>
-
-#include <unistd.h>
-#include <termios.h>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
-
-namespace po = boost::program_options;
+#include <cmath>
+#include <iostream>
+#include <thread>
+#include <vector>
 
 class TestMocap : public Mocap
 {
 public:
-    TestMocap() : Mocap{}, stopFlag{false}, freq{10.}
+    TestMocap() : Mocap{}, stopFlag{false}, freq{10.f}
     {
-        // setup work, but do as little as possible
         this->name = "test";
     }
 
-    ~TestMocap()
+    ~TestMocap() override
     {
-        // cleanup if necessary
         stop_sending_data();
     }
 
     void banner() override
     {
-        // ASCII art generator https://patorjk.com/software/taag/#p=display&f=Small&t=Console%20
-        std::cout<< R"(
+        std::cout << R"(
 ##  _____       _    ##
 ## |_   _|__ __| |_  ##
 ##   | |/ -_|_-<  _| ##
@@ -56,105 +47,95 @@ public:
 #######################)";
     }
 
-    void add_extra_po(boost::program_options::options_description &desc) override
+    void add_extra_po(po::options_description &desc) override
     {
-        // add extra commandline options if you need to.
-        // avoid those already used in UnifiedMocapRouter::read_po()
-        //desc.add_options()
-        //    ("dontmindme,d", boost::program_options::value<std::string>(), "Optimal extra argument for demonstration purposes")
-        //    ("listofint,i", boost::program_options::value<std::vector<unsigned int>>()->multitopken(), "Optional list of values for demonstration purposes")
-        //;
         desc.add_options()
             ("test_freq", po::value<float>(), "Test Mocap new sample frequency")
+            ("test_motion", po::bool_switch()->default_value(false), "Generate smooth 6-DOF circular/attitude motion instead of a static pose")
             ;
     }
 
-    void parse_extra_po(const boost::program_options::variables_map &vm) override
+    void parse_extra_po(const po::variables_map &vm) override
     {
-        /*
-        if (vm.count("dontmindme")) {
-            // value can be accessed with vm["dontmindme"].as<std::string>();
-            std::cout << "Give user some feedback about the chosen" << vm["dontmindme"].as<std::string>() << std::endl;
-        } else {
-            // fail if not found, or use some default value
-            std::cout << "dontmindme not specified. aborting..." << std::endl;
-            std::raise(SIGINT);
-        }
-
-        if (vm.count("listofint")) {
-            // values can be accessed via vm["listofint"].as<std::vector<unsigned int>>();
-        } else {
-            // do something
-        }
-        */
-
         if (vm.count("test_freq") == 1) {
-            this->freq = vm["test_freq"].as<float>();
-            this->freq = (this->freq > 1.f) ? this->freq : 1.f; // limit to 1Hz min
+            const float requested = vm["test_freq"].as<float>();
+            if (!std::isfinite(requested) || requested <= 0.f) {
+                throw RouterError("--test_freq must be a positive number.");
+            }
+            this->freq = std::max(1.f, requested); // limit to 1Hz min
         } else {
-            std::cout << "--test_freq must be given exactly once." << std::endl;
-            std::raise(SIGINT);
+            throw RouterError("--test_freq must be given exactly once.");
         }
-
-        // simulate tracking of one RB
-        //this->trackRB(0);
+        this->motion = (vm.count("test_motion") > 0) && vm["test_motion"].as<bool>();
     }
 
     int connect() override
     {
-        // will be called the first thing after all options are parsed
-        // should be used to establish connection with the MOCAP system, and
-        // configure it if necessary
-
-        // IMPORTANT: 
-        // every time a new sample comes in, the base class method 
-        // "processNewPose" must be invoked.
-        // in this test example, we do this at the end of the send_test_data
-        // thread.
-        // also see the optitrack mocap, which does it with callback
-        testDataSender = std::thread(&TestMocap::send_test_data,
-                                    this,
-                                    1000.f / this->freq // 10Hz
-                                    );
+        const int intervalUs = std::max(100, static_cast<int>(1000000.f / this->freq));
+        testDataSender = std::thread(&TestMocap::send_test_data, this, intervalUs);
         return 0;
     }
 
-    // Simply a method send test data to the pipeline
-    void send_test_data(int intervalMs) {
-        while (!stopFlag) {
-            auto now = std::chrono::high_resolution_clock::now();
-            auto duration = now.time_since_epoch();
-            uint64_t microseconds = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+    void send_test_data(int intervalUs)
+    {
+        const uint64_t t0_ns = time_sync::steady_now_ns();
+        while (!stopFlag.load(std::memory_order_acquire) && !lifecycle::shutdown_requested()) {
+            const uint64_t now_steady_ns = time_sync::steady_now_ns();
+            const uint64_t microseconds = now_steady_ns / 1000ULL;
+            const time_sync::SampleTiming frame_timing{now_steady_ns, true};
 
-            pose_t newPose {
+            pose_t newPose{
                 microseconds,
-                1.f, 2.f, 3.f,      // position
-                0.f, 0.f, 0.f, 1.f  // quaternion (x,y,z,w)
+                1.f, 2.f, 3.f,     // position
+                0.f, 0.f, 0.f, 1.f // quaternion (x,y,z,w)
             };
 
-            for (auto& rb : this->RBs) {
-                rb.setNewPoseENU_NorthFarSide(newPose);
-                this->agent->new_data_available( this->RBs );
+            if (this->motion) {
+                const double t = static_cast<double>(now_steady_ns - t0_ns) * 1.0e-9;
+                constexpr double omega = 1.2; // rad/s orbital frequency
+                newPose.x = static_cast<float>(1.5 * std::cos(omega * t));
+                newPose.y = static_cast<float>(1.5 * std::sin(omega * t));
+                newPose.z = static_cast<float>(1.2 + 0.3 * std::sin(2.0 * omega * t));
+
+                const double roll = 0.20 * std::sin(1.7 * omega * t);
+                const double pitch = 0.15 * std::cos(1.3 * omega * t);
+                const double yaw = omega * t;
+                const double cr = std::cos(0.5 * roll), sr = std::sin(0.5 * roll);
+                const double cp = std::cos(0.5 * pitch), sp = std::sin(0.5 * pitch);
+                const double cy = std::cos(0.5 * yaw), sy = std::sin(0.5 * yaw);
+                newPose.qw = static_cast<float>(cr * cp * cy + sr * sp * sy);
+                newPose.qx = static_cast<float>(sr * cp * cy - cr * sp * sy);
+                newPose.qy = static_cast<float>(cr * sp * cy + sr * cp * sy);
+                newPose.qz = static_cast<float>(cr * cp * sy - sr * sp * cy);
             }
 
-            // Update time delay to agent
-            this->agent->set_time_offset(0.0);
+            for (auto &rb : this->RBs) {
+                rb.setNewPoseENU_NorthFarSide(newPose, frame_timing);
+            }
 
-            // Sleep
-            std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
+            if (this->agent && !this->RBs.empty()) {
+                this->agent->set_time_offset(0.0f);
+                this->agent->new_data_available(this->RBs);
+            }
+
+            // Single interruptible wait: wakes in < 100 us on 'q', SIGINT, or SIGTERM
+            lifecycle::sleep_interruptible_us(static_cast<uint64_t>(intervalUs));
         }
     }
 
-    void stop_sending_data(void) {
-        stopFlag = true;
+    void stop_sending_data()
+    {
+        stopFlag.store(true, std::memory_order_release);
         if (testDataSender.joinable()) {
             testDataSender.join();
         }
     }
+
 private:
     std::thread testDataSender;
-    bool stopFlag;
+    std::atomic<bool> stopFlag;
     float freq;
+    bool motion{false};
 };
 
-#endif // H_MOCAP
+#endif // H_TEST_MOCAP

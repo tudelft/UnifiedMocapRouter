@@ -16,24 +16,18 @@
 #ifndef H_QUALISYS_MOCAP
 #define H_QUALISYS_MOCAP
 
-#include <vector>
-#include <boost/program_options.hpp>
-
+#include <atomic>
+#include <cmath>
+#include <cstring>
 #include <iostream>
-#include <csignal>
-#include <math.h>
-
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include "RTPacket.h"
 #include "RTProtocol.h"
 
 #include "pose_calculations.hpp"
-
-
-namespace po = boost::program_options;
-
-//using namespace boost::asio;
 
 enum QualisysType {
     Error = 0,
@@ -101,30 +95,35 @@ class QualisysMocap : public Mocap
 {
 private:
     std::string server_addr;
-    unsigned short int base_port;
-    unsigned short int stream_port;
-    ArenaDirection long_edge;
+    unsigned short int base_port{22222};
+    unsigned short int stream_port{12345};
+    ArenaDirection long_edge{ArenaDirection::RIGHT};
 
-    bool bigEndian;
+    bool bigEndian{false};
+    bool connected{false};
     CRTProtocol rtProtocol;
+    time_sync::MinDelayClockSync clock_sync{4000000ULL}; // 4 ms default QTM solve+wire floor
 
     std::thread receiverThread;
-    bool shouldStop;
+    std::atomic<bool> shouldStop{false};
 
 public:
-    QualisysMocap() : Mocap{}, base_port{22222}, stream_port{12345}, bigEndian{false}, shouldStop{false}
+    QualisysMocap()
     {
-        // setup work, but do as little as possible
         this->name = "qualisys";
     }
 
-    ~QualisysMocap()
+    ~QualisysMocap() override
     {
-        // cleanup if necessary
-        this->shouldStop = true;
-        this->receiverThread.join();
-        this->rtProtocol.StopCapture();
-        this->rtProtocol.Disconnect();
+        this->shouldStop.store(true, std::memory_order_release);
+        if (this->receiverThread.joinable()) {
+            this->receiverThread.join();
+        }
+        if (this->connected) {
+            this->rtProtocol.StopCapture();
+            this->rtProtocol.Disconnect();
+            this->connected = false;
+        }
     }
 
     void banner() override
@@ -139,29 +138,29 @@ public:
 ######################################)";
     }
 
-    void add_extra_po(boost::program_options::options_description &desc) override
+    void add_extra_po(po::options_description &desc) override
     {
         desc.add_options()
-            ("mocap_ip", boost::program_options::value<std::string>(), "QTM IP.")
-            ("mocap_base_port", boost::program_options::value<unsigned short int>(), "QTM TCP base port.")
-            ("mocap_stream_port", boost::program_options::value<unsigned short int>(), "Arbitrary UDP port 1024-65535 for streaming.")
+            ("mocap_ip", po::value<std::string>(), "QTM IP.")
+            ("mocap_base_port", po::value<unsigned short int>(), "QTM TCP base port.")
+            ("mocap_stream_port", po::value<unsigned short int>(), "Arbitrary UDP port 1024-65535 for streaming.")
+            ("mocap_proc_delay_ms", po::value<float>(), "Estimated QTM camera-to-network baseline processing delay in ms (default 4.0).")
             ("long_edge,l", po::value<std::string>(), "direction of long edge during Motive ground-plane calibration [right, far, left, near]")
             ;
     }
 
-    void parse_extra_po(const boost::program_options::variables_map &vm) override
+    void parse_extra_po(const po::variables_map &vm) override
     {
         if (vm.count("mocap_ip")) {
             std::string val = vm["mocap_ip"].as<std::string>();
             std::cout << "QTM server ip " << val << std::endl;
-            this->server_addr = val;
+            this->server_addr = std::move(val);
         } else {
-            std::cout << "No QTM server ip passed" << std::endl;
-            std::raise(SIGINT);
+            throw RouterError("No QTM server ip passed");
         }
 
-        if (vm.count("mocap_tcp_port")) {
-            unsigned short int val = vm["mocap_base_port"].as<unsigned short int>();
+        if (vm.count("mocap_base_port")) {
+            const unsigned short int val = vm["mocap_base_port"].as<unsigned short int>();
             std::cout << "Connecting to QTM using TCP base port " << val << std::endl;
             this->base_port = val;
         } else {
@@ -170,7 +169,7 @@ public:
         }
 
         if (vm.count("mocap_stream_port")) {
-            unsigned short int val = vm["mocap_stream_port"].as<unsigned short int>();
+            const unsigned short int val = vm["mocap_stream_port"].as<unsigned short int>();
             std::cout << "Telling QTM to stream on UDP port " << val << std::endl;
             this->stream_port = val;
         } else {
@@ -178,40 +177,31 @@ public:
             this->stream_port = 12345;
         }
 
-        if(vm.count("long_edge"))
-        {
-            //if (this->co == CoordinateSystem::UNCHANGED) {
-            //    std::cout << "Can only specify --long_edge/-l when coordinate system is not UNCHANGED. Exiting" << std::endl;
-            //    std::raise(SIGINT);
-            //}
-            std::string le = vm["long_edge"].as<std::string>();
-            boost::algorithm::to_lower(le);
+        if (vm.count("mocap_proc_delay_ms")) {
+            const float delay_ms = vm["mocap_proc_delay_ms"].as<float>();
+            if (!std::isfinite(delay_ms) || delay_ms < 0.f || delay_ms > 500.f) {
+                throw RouterError("mocap_proc_delay_ms must be between 0 and 500 ms");
+            }
+            this->clock_sync.set_base_delay_ns(static_cast<uint64_t>(delay_ms * 1.0e6f));
+        }
 
-            if(le.compare("right") == 0)
-            {
+        if (vm.count("long_edge")) {
+            std::string le = vm["long_edge"].as<std::string>();
+            po::to_lower(le);
+
+            if (le == "right") {
                 this->long_edge = ArenaDirection::RIGHT;
-            }
-            else if(le.compare("far") == 0)
-            {
+            } else if (le == "far") {
                 this->long_edge = ArenaDirection::FAR;
-            }
-            else if (le.compare("left") == 0)
-            {
+            } else if (le == "left") {
                 this->long_edge = ArenaDirection::LEFT;
-            }
-            else if (le.compare("near") == 0)
-            {
+            } else if (le == "near") {
                 this->long_edge = ArenaDirection::NEAR;
-            }
-            else
-            {
-                std::cout << "Long Edge Direction " << le << " not definied. Exiting" << std::endl;
-                std::raise(SIGINT);
+            } else {
+                throw RouterError("Long Edge Direction " + le + " not defined. Exiting");
             }
             std::cout << "Long Edge direction set to " << this->long_edge << std::endl;
-        }
-        else
-        {
+        } else {
             std::cout << "Long Edge direction not set, defaulting to "
                       << this->long_edge << std::endl;
         }
@@ -219,159 +209,132 @@ public:
 
     int connect() override
     {
-        // will be called the first thing after all options are parsed
-        // should be used to establish connection with the MOCAP system, and
-        // configure it if necessary
-
-        // IMPORTANT: 
-        // every time a new sample comes in, the base class method 
-        // "processNewPose" must be invoked.
-        // in this test example, we do this at the end of the send_test_data
-        // thread.
-        // also see the optitrack mocap, which does it with callback
-
-        const int majorVersion = 1;
-        const int minorVersion = 24; // todo: double check this
-        if (!this->rtProtocol.Connect(this->server_addr.c_str(), this->base_port, &this->stream_port, majorVersion, minorVersion, this->bigEndian))
-        {
-            std::cout << "rtProtocol.Connect: " << this->rtProtocol.GetErrorString() << std::endl;
-            std::raise(SIGINT);
+        constexpr int majorVersion = 1;
+        constexpr int minorVersion = 24;
+        if (!this->rtProtocol.Connect(this->server_addr.c_str(), this->base_port, &this->stream_port, majorVersion, minorVersion, this->bigEndian)) {
+            throw RouterError(std::string("rtProtocol.Connect: ") + this->rtProtocol.GetErrorString());
         }
+        this->connected = true;
 
         bool data_available = false;
-        if (!this->rtProtocol.Read6DOFSettings(data_available))
-        {
-            //RCLCPP_ERROR(this->get_logger(), "rtProtocol.Read6DOFSettings: %s", rtProtocol.GetErrorString());
-            std::cout << "error in read 6dof settings" << std::endl;
-            sleep(1);
-            std::raise(SIGINT);
+        if (!this->rtProtocol.Read6DOFSettings(data_available)) {
+            throw RouterError("Error in Qualisys Read6DOFSettings");
         }
 
-        // NULL: just send back to the host that sends the request
-        // cComponent6D: position and rotation matrix
-        if (!this->rtProtocol.StreamFrames(CRTProtocol::RateFrequencyDivisor, 1, this->stream_port, NULL, CRTProtocol::cComponent6d))
-        {
-            std::cout << "rtProtocol.StreamFrames: " << rtProtocol.GetErrorString() << std::endl;
-            std::raise(SIGINT);
+        if (!this->rtProtocol.StreamFrames(CRTProtocol::RateFrequencyDivisor, 1, this->stream_port, nullptr, CRTProtocol::cComponent6d)) {
+            throw RouterError(std::string("rtProtocol.StreamFrames: ") + this->rtProtocol.GetErrorString());
         }
 
-        this->receiverThread = std::thread(&QualisysMocap::data_handler,
-                                    this
-                                    );
-
+        this->receiverThread = std::thread(&QualisysMocap::data_handler, this);
         return 0;
     }
 
-    void data_handler() {
-        while (!this->shouldStop) {
+    void data_handler()
+    {
+        while (!this->shouldStop.load(std::memory_order_acquire) && !lifecycle::shutdown_requested()) {
+            if (!this->agent) {
+                break;
+            }
             bool anyTracked = false;
 
             CRTPacket::EPacketType packetType;
-            if (rtProtocol.Receive(packetType, true) == CNetwork::ResponseType::success)
-            {
-                if (packetType == CRTPacket::PacketData)
-                {
-                    float fX, fY, fZ;
-                    float rmatVec[9];
+            // Bounded 100 ms receive timeout so shutdown never blocks indefinitely if QTM pauses
+            if (rtProtocol.Receive(packetType, true, 100000) == CNetwork::ResponseType::success) {
+                if (packetType == CRTPacket::PacketData) {
+                    const uint64_t rx_steady_ns = time_sync::steady_now_ns();
+                    float fX = 0.f, fY = 0.f, fZ = 0.f;
+                    float rmatVec[9] = {};
 
-                    CRTPacket* rtPacket = rtProtocol.GetRTPacket();
-                    uint64_t markerTimeUs = rtPacket->GetTimeStamp();
+                    CRTPacket *rtPacket = rtProtocol.GetRTPacket();
+                    if (!rtPacket) {
+                        continue;
+                    }
+                    const uint64_t markerTimeUs = rtPacket->GetTimeStamp();
+                    const time_sync::SampleTiming frame_timing =
+                        this->clock_sync.estimate(markerTimeUs, rx_steady_ns);
+                    const double age_s =
+                        (rx_steady_ns > frame_timing.exposureSteadyNs)
+                            ? (static_cast<double>(rx_steady_ns - frame_timing.exposureSteadyNs) * 1.0e-9)
+                            : 0.0;
+                    this->agent->set_time_offset(static_cast<float>(age_s));
 
-                    for (unsigned int i = 0; i < rtPacket->Get6DOFBodyCount(); i++)
-                    {
-                        if (rtPacket->Get6DOFBody(i, fX, fY, fZ, rmatVec))
-                        {
-                            const char* pTmpStr = rtProtocol.Get6DOFBodyName(i);
-                            RigidBody* theRb = nullptr;
+                    for (unsigned int i = 0; i < rtPacket->Get6DOFBodyCount(); i++) {
+                        if (rtPacket->Get6DOFBody(i, fX, fY, fZ, rmatVec)) {
+                            const char *pTmpStr = rtProtocol.Get6DOFBodyName(i);
                             if (!pTmpStr) {
                                 continue;
                             }
 
-                            for (auto& rb : this->RBs) {
-                                if (strcmp(pTmpStr, rb.streaming_name.c_str()) == 0) {
+                            RigidBody *theRb = nullptr;
+                            for (auto &rb : this->RBs) {
+                                if (std::strcmp(pTmpStr, rb.streaming_name.c_str()) == 0) {
                                     theRb = &rb;
                                     break;
                                 }
                             }
 
-                            if (!theRb) {
-                                continue; // untracked
-                            }
-
-                            if ( isnan(fX) || isnan(fY) || isnan(fZ) ) {
+                            if (!theRb || std::isnan(fX) || std::isnan(fY) || std::isnan(fZ)) {
                                 continue;
                             }
 
                             anyTracked = true;
 
-                            quaternion_t quat;
-                            rotationMatrix_t rotM = { .m = {
-                                    { rmatVec[0], rmatVec[3], rmatVec[6] },
-                                    { rmatVec[1], rmatVec[4], rmatVec[7] },
-                                    { rmatVec[2], rmatVec[5], rmatVec[8] }
+                            quaternion_t quat{};
+                            rotationMatrix_t rotM = {{
+                                {rmatVec[0], rmatVec[3], rmatVec[6]},
+                                {rmatVec[1], rmatVec[4], rmatVec[7]},
+                                {rmatVec[2], rmatVec[5], rmatVec[8]}
                             }};
 
                             quaternion_of_rotationMatrix(&quat, &rotM);
 
                             pose_t newPoseENU_longEdgeEast = {
                                 markerTimeUs,
-                                .x = 1e-3f * fX, .y = 1e-3f * fY, .z = 1e-3f * fZ,
-                                .qx = quat.x, .qy = quat.y, .qz = quat.z, .qw = quat.w
+                                1e-3f * fX, 1e-3f * fY, 1e-3f * fZ,
+                                quat.x, quat.y, quat.z, quat.w
                             };
 
                             pose_t newPoseENU_northFarSide = newPoseENU_longEdgeEast;
 
-                            // https://docs.qualisys.com/getting-started/content/8_calibration_series/8a_how_to_calibrate/setting_the_origin_point.htm
-                            // long edge means x to the right
-                            switch(this->long_edge)
-                            {
+                            switch (this->long_edge) {
                                 case ArenaDirection::RIGHT:
-                                    // We do nothing because this is what we want to have
+                                case ArenaDirection::TRUE_NORTH:
                                     break;
                                 case ArenaDirection::FAR:
-                                    // Rotate to align in the yaw plane
                                     newPoseENU_northFarSide.y = newPoseENU_longEdgeEast.x;
                                     newPoseENU_northFarSide.x = -newPoseENU_longEdgeEast.y;
-
                                     newPoseENU_northFarSide.qy = newPoseENU_longEdgeEast.qx;
                                     newPoseENU_northFarSide.qx = -newPoseENU_longEdgeEast.qy;
                                     break;
                                 case ArenaDirection::LEFT:
-                                    // Rotate to align in the yaw plane
                                     newPoseENU_northFarSide.y = -newPoseENU_longEdgeEast.y;
                                     newPoseENU_northFarSide.x = -newPoseENU_longEdgeEast.x;
-
                                     newPoseENU_northFarSide.qy = -newPoseENU_longEdgeEast.qy;
                                     newPoseENU_northFarSide.qx = -newPoseENU_longEdgeEast.qx;
                                     break;
                                 case ArenaDirection::NEAR:
-                                    // Rotate to align in the yaw plane
                                     newPoseENU_northFarSide.y = -newPoseENU_longEdgeEast.x;
                                     newPoseENU_northFarSide.x = newPoseENU_longEdgeEast.y;
-
                                     newPoseENU_northFarSide.qy = -newPoseENU_longEdgeEast.qx;
                                     newPoseENU_northFarSide.qx = newPoseENU_longEdgeEast.qy;
                                     break;
                             }
 
-                            theRb->setNewPoseENU_NorthFarSide( newPoseENU_northFarSide );
+                            theRb->setNewPoseENU_NorthFarSide(newPoseENU_northFarSide, frame_timing);
                         }
                     }
 
-                    if ( this->agent->printMessages && !anyTracked ) {
-                        std::cout << "Received QTM RT data for " << rtPacket->Get6DOFBodyCount() << " 6DOF rigid bodies for host time: " << markerTimeUs << "us";
-                        std::cout << ", but none are tracked";
-                        std::cout << std::endl;
+                    if (this->agent->printMessages.load(std::memory_order_relaxed) && !anyTracked) {
+                        std::cout << "Received QTM RT data for " << rtPacket->Get6DOFBodyCount()
+                                  << " 6DOF rigid bodies for host time: " << markerTimeUs
+                                  << "us, but none are tracked" << std::endl;
                     }
 
                     if (anyTracked) {
-                        // internally, we still check if there _actually_ is a new sample
-                        // for each rigid body
-                        this->agent->new_data_available( this->RBs );
+                        this->agent->new_data_available(this->RBs);
                     }
                 }
             }
-            //std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
 };

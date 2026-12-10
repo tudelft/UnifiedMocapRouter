@@ -16,30 +16,23 @@
 #ifndef H_UNIFIED_OPTITRACK_ROUTER
 #define H_UNIFIED_OPTITRACK_ROUTER
 
-#include <vector>
-#include <mutex>
-#include <boost/program_options.hpp>
-
-#include <iostream>
-#include <csignal>
+#include <string>
 #include <thread>
+#include <vector>
 
+#include "program_options.hpp"
 #include "mocap.hpp"
 #include "agent.hpp"
-
 #include "pose_calculations.hpp"
-
-char getch(void);
 
 class UnifiedMocapRouter
 {
 private:
-    Mocap* mocap;
-    Agent* agent;
-    bool printMessages;
-    bool quiet;
-    float publish_frequency;
-    unsigned int publish_div;
+    Mocap *mocap{nullptr};
+    Agent *agent{nullptr};
+    bool quiet{false};
+    float publish_frequency{0.f};
+    unsigned int publish_div{0};
 
     std::vector<unsigned int> streaming_ids;
     std::vector<std::string> streaming_names;
@@ -47,25 +40,24 @@ private:
 
     void banner();
     void add_base_po();
-    void parse_base_po(int argc, char const *argv[]);
-    //void print_coordinate_system() const;
+    bool parse_base_po(int argc, char const *argv[]);
 
     std::thread keyThread;
 
     void keystroke_loop();
 
 public:
-    UnifiedMocapRouter(Mocap* mocap, Agent* agent);
-    UnifiedMocapRouter(const UnifiedMocapRouter &other);
-    ~UnifiedMocapRouter() {};
+    UnifiedMocapRouter(Mocap *mocap, Agent *agent);
+    UnifiedMocapRouter(const UnifiedMocapRouter &other) = delete;
+    UnifiedMocapRouter &operator=(const UnifiedMocapRouter &other) = delete;
+    ~UnifiedMocapRouter();
 
     /* Function that needs to be called after creating
-     * this object, to start everything */
-    void start(int argc, char const *argv[]);
+     * this object, to start everything. Returns process exit status. */
+    int start(int argc, char const *argv[]);
 
-    boost::program_options::options_description desc;
-    boost::program_options::variables_map vm;
+    po::options_description desc;
+    po::variables_map vm;
 };
 
-
-#endif //H_UNIFIED_OPTITRACK_ROUTER
+#endif // H_UNIFIED_OPTITRACK_ROUTER

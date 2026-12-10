@@ -15,95 +15,209 @@
 
 #include "unified_mocap_router.hpp"
 
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <iostream>
-#include <iomanip>
+#include <poll.h>
 #include <string>
-#include <thread>
-#include <boost/algorithm/string.hpp>
-#include <functional>
-
-#include <unistd.h>
 #include <termios.h>
-#include <inttypes.h>
+#include <thread>
+#include <unistd.h>
 
+#include "lifecycle.hpp"
+#include "version_info.hpp"
 #include "mocap.hpp"
 #include "agent.hpp"
 
-namespace po = boost::program_options;
+namespace {
 
-UnifiedMocapRouter::UnifiedMocapRouter(const UnifiedMocapRouter &other)
+class ScopedTermios
 {
-    (void) other;
-    std::cerr << "Copy constructor for UnifiedMocapRouter not supported. Exiting." << std::endl;
-    std::raise(SIGINT);
+public:
+    ScopedTermios()
+    {
+        if (::isatty(STDIN_FILENO) != 1) {
+            return;
+        }
+        if (::tcgetattr(STDIN_FILENO, &orig_) == 0) {
+            lifecycle::register_termios_restore(orig_);
+            struct termios raw = orig_;
+            raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+            raw.c_cc[VMIN] = 1;
+            raw.c_cc[VTIME] = 0;
+            if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                active_ = true;
+            } else {
+                lifecycle::unregister_termios_restore();
+            }
+        }
+    }
+
+    ScopedTermios(const ScopedTermios &) = delete;
+    ScopedTermios &operator=(const ScopedTermios &) = delete;
+
+    ~ScopedTermios()
+    {
+        if (active_) {
+            ::tcsetattr(STDIN_FILENO, TCSANOW, &orig_);
+            lifecycle::unregister_termios_restore();
+        }
+    }
+
+    bool is_tty() const noexcept { return active_; }
+
+private:
+    struct termios orig_ = {};
+    bool active_{false};
+};
+
+} // namespace
+
+UnifiedMocapRouter::UnifiedMocapRouter(Mocap *mocap, Agent *agent)
+    : mocap{mocap},
+      agent{agent},
+      desc{"Allowed options"},
+      vm{}
+{
+    if (!this->mocap || !this->agent) {
+        throw RouterError("UnifiedMocapRouter constructed with null Mocap or Agent");
+    }
+    this->mocap->enroll_agent(this->agent);
 }
 
-UnifiedMocapRouter::UnifiedMocapRouter(Mocap* mocap, Agent* agent) :
-    printMessages{false}, quiet{false}, desc{"Allowed options"}, vm{}, publish_div{0}, publish_frequency{0.f}
+UnifiedMocapRouter::~UnifiedMocapRouter()
 {
-    // TODO: use builtin forward prediction with the latency estimates plus a 
-    // user-defined interval (on the order of 10ms)?
-    this->mocap = mocap;
-    this->agent = agent;
-    this->mocap->enroll_agent(this->agent);
-
+    lifecycle::set_shutdown_hook(nullptr);
+    if (this->keyThread.joinable()) {
+        lifecycle::request_shutdown();
+        this->keyThread.join();
+    }
 }
 
 void UnifiedMocapRouter::keystroke_loop()
 {
-    // wait for keystrokes
+    ScopedTermios tty_guard;
+
     if (this->quiet) {
-        std::cout << std::endl << "Listening to messages! Press q to quit" << std::endl;
+        std::cout << "\nListening to messages! Press q to quit" << std::endl;
     } else {
-        std::cout << std::endl << "Listening to messages! Press q to quit, Press t to toggle message printing" << std::endl;
+        std::cout << "\nListening to messages! Press q to quit, Press t to toggle message printing" << std::endl;
     }
 
-	while ( const int c = getch() )
-    {
-        switch(c)
-        {
-            case 'q':
-                std::raise(SIGINT);
+    const int wake_fd = lifecycle::wake_read_fd();
+    bool watch_stdin = tty_guard.is_tty();
+
+    while (!lifecycle::shutdown_requested()) {
+        struct pollfd fds[2] = {};
+        nfds_t nfds = 0;
+
+        int wake_idx = -1;
+        int stdin_idx = -1;
+        if (wake_fd >= 0) {
+            wake_idx = static_cast<int>(nfds);
+            fds[nfds].fd = wake_fd;
+            fds[nfds].events = POLLIN;
+            ++nfds;
+        }
+        if (watch_stdin) {
+            stdin_idx = static_cast<int>(nfds);
+            fds[nfds].fd = STDIN_FILENO;
+            fds[nfds].events = POLLIN;
+            ++nfds;
+        }
+
+        if (nfds == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+
+        const int ready = ::poll(fds, nfds, 250);
+        if (lifecycle::shutdown_requested()) {
+            break;
+        }
+        if (ready <= 0) {
+            continue;
+        }
+
+        // Note: do NOT drain wake_fd here so any other threads polling wake_fd
+        // (e.g. sleep_interruptible_us / MavlinkAgent) stay woken as well.
+        if (wake_idx >= 0 && (fds[wake_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            break;
+        }
+
+        if (stdin_idx >= 0 && (fds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char ch = 0;
+            const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
+            if (n <= 0) {
+                watch_stdin = false; // EOF / closed stdin: never spin
+                continue;
+            }
+            if (ch == 'q') {
+                lifecycle::request_shutdown();
                 break;
-            case 't':
-                if (!this->quiet) {
-                    this->agent->togglePrintMessages();
-                }
-                break;
+            }
+            if (ch == 't' && !this->quiet) {
+                this->agent->togglePrintMessages();
+            }
         }
     }
+
+    lifecycle::invoke_shutdown_hook_if_needed();
+    std::cout << "Shutting down..." << std::endl;
 }
 
-void UnifiedMocapRouter::start(int argc, const char *argv[])
+int UnifiedMocapRouter::start(int argc, const char *argv[])
 {
     this->add_base_po();
     this->mocap->add_extra_po(this->desc);
     this->agent->add_extra_po(this->desc);
 
-    this->parse_base_po(argc, argv);
+    if (!this->parse_base_po(argc, argv)) {
+        return 0; // --help printed
+    }
     this->mocap->parse_extra_po(this->vm);
     this->agent->parse_extra_po(this->vm);
 
-    int ret = this->mocap->connect();
+    Agent *agent_ptr = this->agent;
+    lifecycle::set_shutdown_hook([agent_ptr]() { agent_ptr->request_stop(); });
+
+    const int ret = this->mocap->connect();
     if (ret != 0) {
-        std::cout << "Error connecting to mocap server. exiting" << std::endl;
-        std::raise(SIGINT); 
+        throw RouterError("Error connecting to mocap server. exiting");
+    }
+
+    if (lifecycle::shutdown_requested()) {
+        return 0;
     }
 
     this->agent->pre_start();
+    if (lifecycle::shutdown_requested()) {
+        return 0;
+    }
+
     this->keyThread = std::thread(&UnifiedMocapRouter::keystroke_loop, this);
     this->agent->post_start();
 
-    // some blocking code
-    this->keyThread.join();
+    if (this->keyThread.joinable()) {
+        this->keyThread.join();
+    }
+    lifecycle::set_shutdown_hook(nullptr);
+    return 0;
 }
 
 void UnifiedMocapRouter::add_base_po()
 {
     this->desc.add_options()
         ("help,h", "produce help message")
+        ("version,v", "produce version information")
         ("publish_divisor,d", po::value<unsigned int>(), "Publish every <publish_divisor> sample of the incoming MoCap data")
         ("publish_frequency,f", po::value<float>(), "Publish at least at this frequency, if there are new samples.")
+        ("filter_twist", po::value<float>(), "Enable low-pass filtering of both velocity and angular rates with the given cutoff frequency in Hz.")
+        ("filter_vel", po::value<float>(), "Enable/override low-pass filter cutoff frequency for linear velocity in Hz (0 to disable).")
+        ("filter_rate", po::value<float>(), "Enable/override low-pass filter cutoff frequency for angular rates in Hz (0 to disable).")
+        ("filter_order", po::value<unsigned int>(), "Low-pass filter order [1, 2] (default 1; 2 uses an overshoot-free critically-damped cascade).")
+        ("mocap_update_rate", po::value<float>(), "Optional mocap update rate in Hz (compatibility option; filtering adapts automatically using frame timestamps).")
         ("coordinate_system,c", po::value<std::string>(), "coordinate system convention to use [ned, enu]")
         ("coordinate_north,r", po::value<std::string>(), "where north should be relative to the observer. Either non-zero number describing right-hand rotation of north axis from the far side, or one of [right, far, left, near].")
         ("streaming_ids,s", po::value<std::vector<unsigned int>>()->multitoken(), "streaming ids to track")
@@ -113,199 +227,233 @@ void UnifiedMocapRouter::add_base_po()
     ;
 }
 
-void UnifiedMocapRouter::parse_base_po(int argc, char const *argv[])
+bool UnifiedMocapRouter::parse_base_po(int argc, char const *argv[])
 {
-    po::store(po::parse_command_line(argc, argv, this->desc), this->vm);
-    po::notify(vm);
+    try {
+        po::store(po::parse_command_line(argc, argv, this->desc), this->vm);
+        po::notify(vm);
+    } catch (const po::error &e) {
+        std::cerr << "Error: " << e.what() << "\n\n" << this->desc << std::endl;
+        throw RouterError("");
+    }
+
+    if (vm.count("version")) {
+        std::cout << UMR_VERSION_STRING << std::endl;
+        return false;
+    }
 
     if (vm.count("help")) {
-        std::cout << desc << std::endl;
-        exit(0);
+        std::cout << UMR_VERSION_STRING << "\n\n" << desc << std::endl;
+        return false;
     }
 
     if (vm.count("quiet")) {
         this->quiet = true;
-        std::cout << "### Unified Mocap Router: " << this->mocap->name << " -> " << this->agent->name << " ###" << std::endl << std::endl;
+        std::cout << "### " << UMR_VERSION_STRING << ": " << this->mocap->name << " -> " << this->agent->name << " ###\n" << std::endl;
     } else {
         this->banner();
         this->mocap->banner();
         this->agent->banner();
+        std::cout << "\n" << UMR_VERSION_STRING << "\n" << std::endl;
     }
 
-    CoordinateSystem co;
-    if(vm.count("coordinate_system"))
-    {
+    CoordinateSystem co = CoordinateSystem::NED;
+    if (vm.count("coordinate_system")) {
         std::string co_name = vm["coordinate_system"].as<std::string>();
-        boost::algorithm::to_lower(co_name);
+        po::to_lower(co_name);
 
-        //if(co_name.compare("unchanged") == 0) { this->co = CoordinateSystem::UNCHANGED; }
-        //else
-        if(co_name.compare("ned") == 0) { co = CoordinateSystem::NED; }
-        else if (co_name.compare("enu") == 0) { co = CoordinateSystem::ENU; }
-        else {
-            std::cout << "Coordinate system " << co_name << " not definied. Exiting" << std::endl;
-            std::raise(SIGINT);
+        if (co_name == "ned") {
+            co = CoordinateSystem::NED;
+        } else if (co_name == "enu") {
+            co = CoordinateSystem::ENU;
+        } else {
+            throw RouterError("Coordinate system " + co_name + " not defined. Exiting");
         }
         std::cout << "Coordinate system set to " << co << std::endl;
-    }
-    else
-    {
-        std::cout << "Coordinate System not set, exiting" << std::endl;
-                  //<< co << std::endl;
-        std::raise(SIGINT);
+    } else {
+        throw RouterError("Coordinate System not set, exiting");
     }
 
     this->agent->set_csys(co);
 
+    constexpr float half_pi = 1.57079632679489661923f;
+    constexpr float pi = 3.14159265358979323846f;
     float true_north_rad = 0.f;
-    if(vm.count("coordinate_north"))
-    {
-        //if (this->co == CoordinateSystem::UNCHANGED) {
-        //    std::cout << "Can only specify --coordinate_north/-r when coordinate system is not UNCHANGED. Exiting" << std::endl;
-        //    std::raise(SIGINT);
-        //}
+    if (vm.count("coordinate_north")) {
         std::string co_north = vm["coordinate_north"].as<std::string>();
-        boost::algorithm::to_lower(co_north);
+        po::to_lower(co_north);
 
-        if(co_north.compare("right") == 0)
-        {
-            true_north_rad = -M_PI/2.0f;
-        }
-        else if(co_north.compare("far") == 0)
-        {
+        if (co_north == "right") {
+            true_north_rad = -half_pi;
+        } else if (co_north == "far") {
             true_north_rad = 0.f;
-        }
-        else if (co_north.compare("left") == 0)
-        {
-            true_north_rad = +M_PI/2.0f;
-        }
-        else if (co_north.compare("near") == 0)
-        {
-            true_north_rad = +M_PI;
-        }
-        else
-        {
-            true_north_rad = M_PI/180.f * std::atof(co_north.c_str());
-            if (true_north_rad == 0.0) {
-                std::cout << "Coordinate system argument " << co_north << " is neither [near, far, right, left], nor float (for 0.0 use far). Exiting" << std::endl;
-                std::raise(SIGINT);
+        } else if (co_north == "left") {
+            true_north_rad = +half_pi;
+        } else if (co_north == "near") {
+            true_north_rad = +pi;
+        } else {
+            char *endptr = nullptr;
+            errno = 0;
+            const float deg = std::strtof(co_north.c_str(), &endptr);
+            if (errno != 0 || endptr == co_north.c_str() || *endptr != '\0' || !std::isfinite(deg) || deg == 0.0f) {
+                throw RouterError("Coordinate system argument " + co_north +
+                                  " is neither [near, far, right, left], nor non-zero float (for 0.0 use far). Exiting");
             }
-
+            true_north_rad = (pi / 180.f) * deg;
         }
 
         std::cout << "Coordinate system north set to " << co_north << std::endl;
-    }
-    else
-    {
-        std::cout << "Coordinate System north not set, exiting" << std::endl;
-        //          << this->co_north << std::endl;
-        std::raise(SIGINT);
+    } else {
+        throw RouterError("Coordinate System north not set, exiting");
     }
 
     this->agent->set_north(true_north_rad);
 
     if (vm.count("publish_frequency") + vm.count("publish_divisor") == 0) {
-        std::cout << "must pass at least one of --publish_frequency/-f or --publish_divisor/-d" << std::endl;
-        exit(1);
+        throw RouterError("must pass at least one of --publish_frequency/-f or --publish_divisor/-d");
     }
 
     if (vm.count("publish_frequency")) {
         this->publish_frequency = vm["publish_frequency"].as<float>();
-        if (this->publish_frequency <= 0.f) {
-            std::cout << "publish_frequency must be greater than 0" << std::endl;
-            exit(1);
+        if (!std::isfinite(this->publish_frequency) || this->publish_frequency <= 0.f) {
+            throw RouterError("publish_frequency must be greater than 0");
         }
-        std::cout << "If input data permets, publishing at " 
+        std::cout << "If input data permets, publishing at "
                   << this->publish_frequency << " Hz" << std::endl;
-    } 
+    }
 
     if (vm.count("publish_divisor")) {
         this->publish_div = vm["publish_divisor"].as<unsigned int>();
         if (this->publish_div == 0) {
-            std::cout << "publish_divisor must be greater than 0" << std::endl;
-            exit(1);
+            throw RouterError("publish_divisor must be greater than 0");
         }
         std::cout << "Publishing every "
                   << this->publish_div << " th sample that will be received." << std::endl;
     }
 
-    this->agent->set_publish_speed( this->publish_div, this->publish_frequency );
+    this->agent->set_publish_speed(this->publish_div, this->publish_frequency);
 
-    if ((vm.count("streaming_ids") > 0) + (vm.count("streaming_names") > 0) != 1) {
-        std::cout << "Must supply either --streaming_ids/-s or --streaming_names. Exciting" << std::endl;
-        std::raise(SIGINT);
+    if (vm.count("mocap_update_rate") > 0) {
+        const float mocap_rate = vm["mocap_update_rate"].as<float>();
+        if (!std::isfinite(mocap_rate) || mocap_rate <= 0.f) {
+            throw RouterError("mocap_update_rate must be greater than 0 Hz");
+        }
     }
 
-    if(vm.count("streaming_ids"))
-    {
+    float filter_vel_hz = 0.f;
+    float filter_rate_hz = 0.f;
+    if (vm.count("filter_twist") > 0) {
+        const float filter_twist_hz = vm["filter_twist"].as<float>();
+        if (!std::isfinite(filter_twist_hz) || filter_twist_hz < 1e-3f) {
+            throw RouterError("filter_twist cutoff frequency must be at least 0.001 Hz");
+        }
+        filter_vel_hz = filter_twist_hz;
+        filter_rate_hz = filter_twist_hz;
+    }
+
+    if (vm.count("filter_vel") > 0) {
+        const float val = vm["filter_vel"].as<float>();
+        if (!std::isfinite(val) || val < 0.f || (val > 0.f && val < 1e-3f)) {
+            throw RouterError("filter_vel must be 0 (disabled) or at least 0.001 Hz");
+        }
+        filter_vel_hz = val;
+    }
+
+    if (vm.count("filter_rate") > 0) {
+        const float val = vm["filter_rate"].as<float>();
+        if (!std::isfinite(val) || val < 0.f || (val > 0.f && val < 1e-3f)) {
+            throw RouterError("filter_rate must be 0 (disabled) or at least 0.001 Hz");
+        }
+        filter_rate_hz = val;
+    }
+
+    unsigned int filter_order = 1U;
+    if (vm.count("filter_order") > 0) {
+        filter_order = vm["filter_order"].as<unsigned int>();
+        if (filter_order != 1U && filter_order != 2U) {
+            throw RouterError("filter_order must be 1 or 2");
+        }
+    }
+
+    const bool filtering_enabled = (filter_vel_hz > 0.f) || (filter_rate_hz > 0.f);
+    if (filtering_enabled) {
+        std::cout << "Enabling dt-adaptive low-pass filtering (order " << filter_order
+                  << "): velocity=" << filter_vel_hz << " Hz, angular_rate=" << filter_rate_hz
+                  << " Hz" << std::endl;
+    }
+
+    if ((vm.count("streaming_ids") > 0) + (vm.count("streaming_names") > 0) != 1) {
+        throw RouterError("Must supply either --streaming_ids/-s or --streaming_names. Exiting");
+    }
+
+    if (vm.count("streaming_ids")) {
         this->streaming_ids = vm["streaming_ids"].as<std::vector<unsigned int>>();
     }
 
-    if(vm.count("streaming_names"))
-    {
+    if (vm.count("streaming_names")) {
         this->streaming_names = vm["streaming_names"].as<std::vector<std::string>>();
     }
 
-    if(vm.count("craft_noses"))
-    {
+    if (vm.count("craft_noses")) {
         this->craft_nose_strings = vm["craft_noses"].as<std::vector<std::string>>();
-        if ( (this->craft_nose_strings.size() != this->streaming_ids.size()) &&
-            (this->craft_nose_strings.size() != this->streaming_names.size()) ) {
-            std::cout << "Streaming IDs or streaming names input must be the same length as craft_noses!" << std::endl;
-            std::raise(SIGINT);
+        const size_t num_targets =
+            vm.count("streaming_ids") ? this->streaming_ids.size() : this->streaming_names.size();
+        if (this->craft_nose_strings.size() != num_targets) {
+            throw RouterError("Streaming IDs or streaming names input must be the same length as craft_noses!");
         }
+
+        this->mocap->reserve_rigid_bodies(num_targets);
 
         for (size_t i = 0; i < this->craft_nose_strings.size(); ++i) {
             std::string str = this->craft_nose_strings[i];
-            boost::algorithm::to_lower(str);
+            po::to_lower(str);
 
-            ArenaDirection dir;
-            if(str.compare("right") == 0)
-            {
+            ArenaDirection dir = ArenaDirection::FAR;
+            if (str == "right") {
                 dir = ArenaDirection::RIGHT;
-            }
-            else if(str.compare("far") == 0)
-            {
+            } else if (str == "far") {
                 dir = ArenaDirection::FAR;
-            }
-            else if (str.compare("left") == 0)
-            {
+            } else if (str == "left") {
                 dir = ArenaDirection::LEFT;
-            }
-            else if (str.compare("near") == 0)
-            {
+            } else if (str == "near") {
                 dir = ArenaDirection::NEAR;
-            }
-            else
-            {
-                std::cout << "A/C Nose Direction " << str << " not definied. Exiting" << std::endl;
-                std::raise(SIGINT);
+            } else {
+                throw RouterError("A/C Nose Direction " + str + " not defined. Exiting");
             }
 
-            RigidBody *rb;
             if (vm.count("streaming_ids") > 0) {
-                std::cout << "Creating rigid body with streaming id " << this->streaming_ids[i] << " and nose direction " << dir << std::endl;
-                rb = new RigidBody( this->streaming_ids[i], dir );
-            } else { // if(vm.count("streaming_names")) { // redundant
-                std::cout << "Creating rigid body with streaming name " << this->streaming_names[i] << " and nose direction " << dir << std::endl;
-                rb = new RigidBody( i, this->streaming_names[i], dir );
+                std::cout << "Creating rigid body with streaming id " << this->streaming_ids[i]
+                          << " and nose direction " << dir << std::endl;
+                RigidBody rb(this->streaming_ids[i], dir);
+                if (filtering_enabled) {
+                    rb.setDerivativeFilterOrder(filter_order);
+                    rb.enableDerivativeFiltering(filter_vel_hz, filter_rate_hz);
+                }
+                this->mocap->track_rigid_body(rb);
+                this->agent->register_rigid_body(rb);
+            } else {
+                std::cout << "Creating rigid body with streaming name " << this->streaming_names[i]
+                          << " and nose direction " << dir << std::endl;
+                RigidBody rb(static_cast<unsigned int>(i), this->streaming_names[i], dir);
+                if (filtering_enabled) {
+                    rb.setDerivativeFilterOrder(filter_order);
+                    rb.enableDerivativeFiltering(filter_vel_hz, filter_rate_hz);
+                }
+                this->mocap->track_rigid_body(rb);
+                this->agent->register_rigid_body(rb);
             }
-
-            this->mocap->track_rigid_body(*rb);
-            this->agent->register_rigid_body(*rb);
         }
+    } else {
+        throw RouterError("A/C nose direction not set, exiting");
     }
-    else
-    {
-        std::cout << "A/C nose direction not set, exiting" << std::endl;
-        std::raise(SIGINT);
-    }
+
+    return true;
 }
 
 void UnifiedMocapRouter::banner()
 {
     // generator and font: https://patorjk.com/software/taag/#p=display&f=Small&t=Type%20Something%20
-    std::cout<< R"(
+    std::cout << R"(
 #####################################################################################
 ##  _   _      _  __ _        _ __  __                   ___          _            ##
 ## | | | |_ _ (_)/ _(_)___ __| |  \/  |___  __ __ _ _ __| _ \___ _  _| |_ ___ _ _  ##
@@ -313,194 +461,4 @@ void UnifiedMocapRouter::banner()
 ##  \___/|_||_|_|_| |_\___\__,_|_|  |_\___/\__\__,_| .__/_|_\___/\_,_|\__\___|_|   ##
 ##                                                 |_|                             ##
 #####################################################################################)";
-}
-
-/*
-void UnifiedMocapRouter::print_coordinate_system() const
-{
-    // There's probably a better way to do this but I can't think
-    // of it. So a bunch of nested switch-case statements it is.
-    std::cout<< R"( 
-               far
-     +──────────────────────────+
-     │                          │)";
-    switch(this->craft_nose)
-    {
-        case ArenaDirection::RIGHT:
-            std::cout << R"(
-     │                          │
-     │       [craft] ▶          │
-     │                          │)";
-            break;
-        case ArenaDirection::FAR:
-            std::cout << R"(
-     │            ▲             │
-     │         [craft]          │
-     │                          │)";
-            break;
-        case ArenaDirection::LEFT:
-            std::cout << R"(
-     │                          │
-     │       ◀ [craft]          │
-     │                          │)";
-            break;
-        case ArenaDirection::NEAR:
-            std::cout << R"(
-     │                          │
-     │         [craft]          │
-     │            ▼             │)";
-            break;
-    }
-
-    std::cout << R"(
-left │                          │ right )";
-
-    // If the up_axis is not detected the CO is not well defined
-    // and we can't draw the coordinate system
-    if(this->up_axis == UpAxis::NOTDETECTED)
-    {
-        std::cout << R"(
-     │ UpAxis could not be      │
-     │ detected. CO not well    │ 
-     │ defined. Use a newer     │ 
-     │ version of motive.       │)" << std::endl;
-        return;
-    }
-    switch(this->co)
-    {
-        case CoordinateSystem::UNCHANGED:
-            switch(this->up_axis)
-            {
-                case UpAxis::X:
-                    std::cout << R"( 
-     │      ↑                   │
-     │    x ⊙ →                 │
-     │                          │
-     │    y-z Unchanged         │)";
-                    break;
-                case UpAxis::Y:
-                    std::cout << R"( 
-     │      ↑                   │
-     │    y ⊙ →                 │
-     │                          │
-     │    x-z Unchanged         │)";
-                    break;
-                case UpAxis::Z:
-                    std::cout << R"( 
-     │      ↑                   │
-     │    z ⊙ →                 │
-     │                          │
-     │    x-y Unchanged         │)";
-                    break;
-            }
-            break;
-        case CoordinateSystem::NED:
-            switch (this->co_north)
-            {
-                case ArenaDirection::RIGHT:
-                    std::cout << R"( 
-     │                          │
-     │   z  ⓧ → x               │
-     │    y ↓                   │)";
-                    break;
-                case ArenaDirection::FAR:
-                    std::cout << R"( 
-     │    x ↑                   │
-     │   z  ⓧ → y               │
-     │                          │)";
-                    break;
-                case ArenaDirection::LEFT:
-                    std::cout << R"( 
-     │    y ↑                   │
-     │  x ← ⓧ z                 │
-     │                          │)";
-                    break;
-                case ArenaDirection::NEAR:
-                    std::cout << R"( 
-     │                          │
-     │  y ← ⓧ z                 │
-     │    x ↓                   │)";
-                    break;
-                case ArenaDirection::TRUE_NORTH: {
-                    int rounded = static_cast<int>(std::round(this->true_north_deg));
-                    char sign = (this->true_north_deg < 0) ? '-' : '+';
-                    std::cout << R"( 
-     │north )" << sign << std::setw(3) << std::setfill(' ') << std::abs(rounded) << R"(° from far side │)" << R"(
-     │      ⓧ                   │
-     │     z                    │)";
-                    break;
-                }
-            }
-            break;
-        case CoordinateSystem::ENU:
-            switch (this->co_north)
-            {
-                case ArenaDirection::FAR:
-                    std::cout << R"( 
-     │    y ↑                   │
-     │   z  ⊙ → x               │
-     │                          │)";
-                    break;
-                case ArenaDirection::LEFT:
-                    std::cout << R"( 
-     │    x ↑                   │
-     │  y ← ⊙ z                 │
-     │                          │)";
-                    break;
-                case ArenaDirection::NEAR:
-                    std::cout << R"( 
-     │                          │
-     │  x ← ⊙ z                 │
-     │    y ↓                   │)";
-                    break;
-                case ArenaDirection::RIGHT:
-                    std::cout << R"( 
-     │                          │
-     │   z  ⊙ → y               │
-     │    x ↓                   │)";
-                    break;
-                case ArenaDirection::TRUE_NORTH: {
-                    int rounded = static_cast<int>(std::round(this->true_north_deg));
-                    char sign = (this->true_north_deg < 0) ? '-' : '+';
-                    std::cout << R"( 
-     │north )" << sign << std::setw(3) << std::setfill(' ') << std::abs(rounded) << R"(° from far side │)" << R"(
-     │      ⊙                   │
-     │     z                    │)";
-                    break;
-                }
-            }
-            break;
-
-    }
-    
-    std::cout<<R"(
-     │                          │
-     +──────────────────────────+
-     │    Observers  (near)     │
-     └──────────────────────────┘
-     Assuming calibration triangle 
-     long-edge has pointed to )" << this->long_edge << std::endl;
-}
-*/
-
-// Function to simulate getch() in Linux
-char getch(void) {
-    struct termios oldt, newt;
-    char ch;
-
-    // Get the current terminal attributes
-    tcgetattr(STDIN_FILENO, &oldt);
-    
-    // Set new terminal attributes for raw input
-    newt = oldt;
-    newt.c_lflag &= ~(ICANON | ECHO); // Disable canonical mode and echo
-    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-
-    // Read a single character
-    ch = getchar();
-
-    // Restore old terminal attributes
-    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-
-    return ch;
 }
